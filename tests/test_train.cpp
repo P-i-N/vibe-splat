@@ -722,7 +722,7 @@ TEST_CASE("Pose gradients match finite differences of the loss", "[train][vulkan
   if (ctx == nullptr) SKIP("No usable Vulkan device");
   const Camera camera = test_camera(72, 56);
   const auto target = noise_target(camera.width, camera.height, 53);
-  const GaussianCloud cloud = random_cloud(300, 0, 59);
+  const GaussianCloud cloud = random_cloud(300, 2, 59);
   const auto loss_at = [&](const std::array<float, 6> &move) {
     return reference_loss(reference_render(cloud, refined_pose(camera, move), {.noCutoffs = true}), target, 0.2).loss;
   };
@@ -738,8 +738,8 @@ TEST_CASE("Pose gradients match finite differences of the loss", "[train][vulkan
   Trainer trainer(*ctx, cloud, options);
   const StepStats stats = trainer.compute_gradients(camera, target);
   std::println("  pose:");
-  // Not exact: it leaves out how the camera turns each Gaussian's shape.
-  check_close(to_double(std::vector<float>(stats.poseGradient.begin(), stats.poseGradient.end())), numeric, "pose", 0.95, 0.3);
+  // Finite differences use noCutoffs while the GPU stops at 3 sigma, 1/255 and transmittance 1e-4.
+  check_close(to_double(std::vector<float>(stats.poseGradient.begin(), stats.poseGradient.end())), numeric, "pose", 0.999, 0.06);
 
   // The move is the one the gradient was taken for: a point in camera space turns and shifts.
   const Camera moved = refined_pose(camera, {0.f, 0.1f, 0.f, 0.2f, 0.f, 0.f});
@@ -886,4 +886,56 @@ TEST_CASE("The growth cap scales with the length of training", "[train]") {
   CHECK(growth_factor(options) == 6.0);
   options.maxGrowth = 0.0;
   CHECK(growth_factor(options) == 0.0);
+}
+
+TEST_CASE("The 1D needle hinge penalty spares flat 2D disks and matches finite differences", "[train][vulkan]") {
+  vk::Context *ctx = test::context();
+  if (ctx == nullptr) SKIP("No usable Vulkan device");
+  const Camera camera = test_camera(48, 36);
+  const auto target = noise_target(camera.width, camera.height, 97);
+  GaussianCloud cloud = random_cloud(12, 0, 101);
+  // Gaussian 0: 1D needle (longest >> middle >= shortest -> penalised).
+  cloud.scales[0] = 1.5f;
+  cloud.scales[1] = -1.6f;
+  cloud.scales[2] = -2.2f;
+  // Gaussian 1: 2D flat surflet disk (longest == middle >> shortest -> zero needle penalty).
+  cloud.scales[3] = 0.4f;
+  cloud.scales[4] = 0.4f;
+  cloud.scales[5] = -5.0f;
+
+  ReferenceOptions refBase{}, refNeedle{};
+  refNeedle.needleReg = 0.5f;
+  const ReferenceLoss loss = reference_loss(reference_render(cloud, camera, refBase), target, 0.2);
+  const ParameterGradients cpuBase = reference_gradients(cloud, camera, loss.adjoint, refBase);
+  const ParameterGradients cpuNeedle = reference_gradients(cloud, camera, loss.adjoint, refNeedle);
+  // Flat 2D disk receives zero needle gradient on all 3 axes.
+  for (std::size_t a = 0; a < 3; ++a) {
+    CHECK_THAT(cpuNeedle.scales[3 + a], WithinAbs(cpuBase.scales[3 + a], 1e-12));
+  }
+  // 1D needle receives finite-difference-exact hinge gradient on longest and middle axes.
+  constexpr double kNeedleLogRatio = 2.48490665;
+  const auto needle_penalty = [&](const GaussianCloud &c) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < c.size(); ++i) {
+      double l[3] = {c.scales[i * 3], c.scales[i * 3 + 1], c.scales[i * 3 + 2]};
+      std::sort(std::begin(l), std::end(l));
+      const double excess = std::max(0.0, l[2] - l[1] - kNeedleLogRatio);
+      sum += 0.5 * static_cast<double>(refNeedle.needleReg) / static_cast<double>(c.size()) * excess * excess;
+    }
+    return sum;
+  };
+  for (std::size_t k = 0; k < 6; ++k) {
+    GaussianCloud up = cloud, down = cloud;
+    up.scales[k] += 1e-3f;
+    down.scales[k] -= 1e-3f;
+    const double numeric = (needle_penalty(up) - needle_penalty(down)) / (static_cast<double>(up.scales[k]) - down.scales[k]);
+    CHECK_THAT(cpuNeedle.scales[k] - cpuBase.scales[k], WithinAbs(numeric, 1e-7));
+  }
+
+  TrainerOptions gpuOpts;
+  gpuOpts.needleReg = refNeedle.needleReg;
+  Trainer trainer(*ctx, cloud, gpuOpts);
+  trainer.compute_gradients(camera, target);
+  const auto gpu = trainer.gradients();
+  check_close(to_double(gpu.scales), cpuNeedle.scales, "needle scales", trainer.uses_fixed_point() ? 0.99 : 0.9999, 0.02);
 }

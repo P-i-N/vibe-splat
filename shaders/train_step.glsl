@@ -37,25 +37,26 @@ layout(push_constant) uniform Push {
   float perValue;      // MODE_CURVATURE: 1 / values in the image
   uint seed;           // Of this pass's random rounding
   uint shFloats;       // Of GaussianCloud's sh per Gaussian: the stride of its state and gradients
+  float needleReg;     // Soft 1D needle hinge penalty per Gaussian (option / count)
 } pc;
 
 const float SH_C0 = 0.28209479177387814;
 
 // Adam (Kingma and Ba 2015), or with radius at or above 0 a step of 3DGS^2-TR:
-// the averaged gradient over the curvature, clipped to the radius. The first
-// moment moves by a tenth a step, far more than its rounding; the second by a
-// thousandth, under half its rounding, so it is rounded at random, which keeps
-// its average exact. The step uses both before rounding.
+// the averaged gradient over the curvature, clipped to the radius. Both
+// bfloat16 moments use stochastic rounding (with independent streams) so
+// sub-ULP late-training updates never stall, while the step itself uses the
+// full-precision float values before rounding.
 void step_parameter(inout float value, inout uint state, float g, float rate, float radius, uint index) {
   const float m = pc.beta1 * bf16_load(state, 0u) + (1.0 - pc.beta1) * g;
   if (radius >= 0.0) {
     const float change = (m / pc.correction1) / max(bf16_load(state, 1u) * pc.curvatureScale, 1e-30);
     value -= clamp(change, -radius, radius);
-    state = bf16_store(state, 0u, bf16_round(m));
+    state = bf16_store(state, 0u, bf16_stochastic(m, index ^ 0x9E3779B9u, pc.seed));
   } else {
     const float v = pc.beta2 * bf16_load(state, 1u) + (1.0 - pc.beta2) * g * g;
     value -= rate * (m / pc.correction1) / (sqrt(v / pc.correction2) + pc.epsilon);
-    state = bf16_store(bf16_store(state, 0u, bf16_round(m)), 1u, bf16_stochastic(v, index, pc.seed));
+    state = bf16_store(bf16_store(state, 0u, bf16_stochastic(m, index ^ 0x9E3779B9u, pc.seed)), 1u, bf16_stochastic(v, index, pc.seed));
   }
 }
 
@@ -68,13 +69,18 @@ uint with_curvature(uint state, float g, uint index) {
 // Half floats, as the coefficients above degree 0 are stored, rounded at
 // random like the second moment: a step is often under half their rounding.
 uint half_stochastic(float x, uint index, uint seed) {
-  const uint nearest = packHalf2x16(vec2(x, 0.0));
+  uint nearest = packHalf2x16(vec2(x, 0.0)) & 0xFFFFu;
+  if (x < 0.0 && nearest == 0u) {
+    nearest = 0x8000u;
+  } else if (x > 0.0 && nearest == 0x8000u) {
+    nearest = 0u;
+  }
   const float rounded = unpackHalf2x16(nearest).x;
   if (rounded == x || isinf(rounded)) {
     return nearest;
   }
   // The other neighbour: one step away from zero if x lies beyond, else towards it.
-  const uint other = abs(x) > abs(rounded) ? nearest + 1u : nearest - 1u;
+  const uint other = (abs(x) > abs(rounded) ? nearest + 1u : nearest - 1u) & 0xFFFFu;
   const float gap = unpackHalf2x16(other).x - rounded;
   return train_uniform(index, seed) < (x - rounded) / gap ? other : nearest;
 }

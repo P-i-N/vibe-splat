@@ -91,14 +91,15 @@ using CameraKey = std::tuple<int, int, std::int64_t, int, std::string, std::stri
 
 class CameraSet {
 public:
-  // Scale goes from the size the focal estimate was made for to the stored size.
-  int add(const RgbImage &stored, double scale, const FocalEstimate &focal, const ExifData &exif, const ManualIntrinsics &manual) {
+  // Scales go from the size the focal estimate was made for to the stored size.
+  int add(const RgbImage &stored, double scaleX, double scaleY, const FocalEstimate &focal, const ExifData &exif, const ManualIntrinsics &manual) {
     IngestCamera camera;
     camera.width = stored.width;
     camera.height = stored.height;
-    camera.fx = camera.fy = focal.pixels * scale;
-    camera.cx = manual.cx ? *manual.cx * scale : stored.width * 0.5;
-    camera.cy = manual.cy ? *manual.cy * scale : stored.height * 0.5;
+    camera.fx = focal.pixels * scaleX;
+    camera.fy = focal.pixels * scaleY;
+    camera.cx = manual.cx ? *manual.cx * scaleX : stored.width * 0.5;
+    camera.cy = manual.cy ? *manual.cy * scaleY : stored.height * 0.5;
     camera.focalSource = focal.source;
     camera.make = exif.make;
     camera.model = exif.model;
@@ -154,16 +155,17 @@ struct ImageStore {
   [[nodiscard]] IngestImage store(RgbImage image, const std::string &name, const ExifData &exif, const fs::path &source,
                                   std::optional<double> videoSeconds) {
     const FocalEstimate focal = estimate_focal(image.width, image.height, exif, options.manual);
-    const int originalLongest = std::max(image.width, image.height);
+    const int origW = image.width, origH = image.height;
     image = downscale_to_fit(std::move(image), options.maxSize);
-    const double scale = static_cast<double>(std::max(image.width, image.height)) / originalLongest;
+    const double scaleX = static_cast<double>(image.width) / origW;
+    const double scaleY = static_cast<double>(image.height) / origH;
 
     const std::string file = "images/" + name + (options.png ? ".png" : ".jpg");
     write_image(image, options.project / file, options.jpegQuality);
 
     IngestImage entry;
     entry.file = file;
-    entry.cameraId = cameras.add(image, scale, focal, exif, options.manual);
+    entry.cameraId = cameras.add(image, scaleX, scaleY, focal, exif, options.manual);
     entry.source = source.string();
     entry.videoSeconds = videoSeconds;
     entry.captureTime = exif.dateTimeOriginal;

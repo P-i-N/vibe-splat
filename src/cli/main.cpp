@@ -154,6 +154,8 @@ train options (writes project/splat.ply, .cgc, .html and preview_*.png):
   --opacity-reg <x>       Penalise opacity by this times its mean, so that unneeded
                           Gaussians fade (3DGS-MCMC uses 0.01; default 0)
   --scale-reg <x>         Penalise size the same way (3DGS-MCMC uses 0.01; default 0)
+  --needle-reg <x>        Penalise 1D needle aspect ratios > 12:1 while sparing flat disks
+                          (default 0)
   --position-noise <x>    Move nearly transparent Gaussians at random each step, by this
                           times the position rate (3DGS-MCMC uses 5e5; default 0)
   --mip-filter            Mip-Splatting's filters against aliasing: a 0.1 pixel dilation
@@ -531,7 +533,7 @@ int cmd_train(const GlobalOptions &opts) {
   args.allow_only({"out", "iterations", "lambda-ssim", "sh-degree", "max-size", "max-views", "holdout", "seed", "report-every", "save-every",
                    "no-densify", "densify", "gradient-threshold", "vram-budget", "max-gaussians", "prune", "full-resolution", "exposure", "full-adam",
                    "threshold-rise", "split-threshold", "dense-fraction", "densify-interval", "score-views", "score-min-pixels", "explore",
-                   "significance-prune", "point-extent", "adaptive-schedule", "max-growth", "opacity-reg", "scale-reg", "position-noise", "mip-filter", "mip-filter-2d", "mip-filter-3d", "edge-split", "recovery-prune", "sh-dropout", "refine-poses", "second-order", "dense-init", "sparse-init", "no-align", "no-html", "view"});
+                   "significance-prune", "point-extent", "adaptive-schedule", "max-growth", "opacity-reg", "scale-reg", "needle-reg", "position-noise", "mip-filter", "mip-filter-2d", "mip-filter-3d", "edge-split", "recovery-prune", "sh-dropout", "refine-poses", "second-order", "dense-init", "sparse-init", "no-align", "no-html", "view"});
   if (args.positionals().size() != 1) {
     std::println(stderr, "Usage: splat train <project> [options]  (see splat --help)");
     return 2;
@@ -575,6 +577,7 @@ int cmd_train(const GlobalOptions &opts) {
   if (args.has("max-growth")) options.maxGrowth = std::max(args.number("max-growth", 0.0), 0.0);
   options.opacityReg = std::max(args.number("opacity-reg", options.opacityReg), 0.f);
   options.scaleReg = std::max(args.number("scale-reg", options.scaleReg), 0.f);
+  options.needleReg = std::max(args.number("needle-reg", options.needleReg), 0.f);
   options.positionNoise = std::max(args.number("position-noise", options.positionNoise), 0.f);
   options.mipFilter2d = args.has("mip-filter") || args.has("mip-filter-2d");
   options.mipFilter3d = args.has("mip-filter") || args.has("mip-filter-3d");

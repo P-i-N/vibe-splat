@@ -32,6 +32,7 @@ struct TrainerOptions {
   // scaleReg * mean(exp(scale)) over the Gaussians. 0 is off.
   float opacityReg = 0.f;
   float scaleReg = 0.f;
+  float needleReg = 0.f;  // Soft quadratic hinge when longest/middle axis ratio exceeds 12:1
   // 3DGS-MCMC's exploration: after each step, positions move by this times the
   // position rate, scaled by the covariance and gated to the nearly transparent.
   float positionNoise = 0.f;
@@ -152,6 +153,8 @@ public:
   // How the camera of the next compute_gradients() or step() exposed its
   // photo: the loss compares the photo with the render through it.
   void set_exposure(const Exposure &exposure) { exposureValues_ = exposure; }
+  // Whether step() accumulates densification statistics (off once densification and pruning are done).
+  void set_collect_statistics(bool enabled) noexcept { collectStats_ = enabled; }
 
   // Replaces Gaussians by densify_cloud() from what has been collected, keeping
   // the optimiser state of survivors, and starts collecting anew.
@@ -192,9 +195,9 @@ public:
   [[nodiscard]] std::uint64_t staging_bytes() const noexcept { return targetStaging_ ? targetStaging_->size() : 0; }
   [[nodiscard]] std::uint64_t bytes_per_gaussian() const noexcept;
   static constexpr std::uint64_t kBytesPerTileEntry = 16;
-  // Image, exposed image and adjoint 16 each, SSIM fields 48, stops 4, and
+  // Image, exposed image and adjoint 16 each, SSIM fields 36, stops 4, and
   // the target three times (device, staging, prefetch) at 4.
-  static constexpr std::uint64_t kBytesPerPixel = 112;
+  static constexpr std::uint64_t kBytesPerPixel = 100;
 
 private:
   struct Group; // A flat parameter array with its optimiser state
@@ -207,10 +210,10 @@ private:
   void finish_timing();
   void ensure_size(int width, int height);
   void upload_camera(const Camera &camera);
-  std::uint32_t record_prepare();
+  std::uint32_t record_prepare(std::size_t targetBytes = 0);
   void record_forward(VkCommandBuffer cmd, std::uint32_t entries);
-  void record_backward(VkCommandBuffer cmd);
-  void record_backward_from_adjoint(VkCommandBuffer cmd);
+  void record_backward(VkCommandBuffer cmd, bool statistics);
+  void record_backward_from_adjoint(VkCommandBuffer cmd, bool statistics);
   // The chain rule from the backward pass's sums to the parameters, and what
   // becomes of the gradients; `statistics` adds to the densification statistics.
   void record_chain(VkCommandBuffer cmd, Chain mode, bool statistics, const LearningRates *rates);
@@ -232,7 +235,7 @@ private:
   std::uint32_t shRetained_ = 0, shSeed_ = 0;
   bool fixedPoint_ = false;
   int width_ = 0, height_ = 0;
-  std::uint32_t gridW_ = 0, tileCount_ = 0;
+  std::uint32_t gridW_ = 0, tileCount_ = 0, lastVisible_ = 0;
 
   vk::ComputePipeline preprocess_, binCount_, binEmit_, tileRanges_, forward_, exposure_, ssim_, loss_, exposureBackward_, errorMask_, score_, hutchinson_, gradient_,
       shStep_, noise_, gather_;
@@ -240,13 +243,14 @@ private:
   std::uint32_t curvatureUpdates_ = 0;
   Exposure exposureValues_ = kNeutralExposure;
   bool exposing_ = false; // The last iteration ran the exposure passes
+  bool collectStats_ = true;
   float scoreErrorShare_ = 0.f; // Above 0: this iteration marks high-error pixels
   std::optional<vk::ComputePipeline> backward_, fixedToFloat_;
   vk::RadixSorter sorter_;
 
   std::vector<std::unique_ptr<Group>> groups_; // positions, scales, rotations, opacities, sh
 
-  std::unique_ptr<vk::Buffer> camera_, counters_, fixedScale_;
+  std::unique_ptr<vk::Buffer> camera_, counters_, countersGpu_, fixedScale_;
   std::unique_ptr<vk::Buffer> splats_, keys_, values_, tmpKeys_, tmpValues_, coverage_, rawGradients_, stats_, filter3d_, edge_;
   std::unique_ptr<vk::Buffer> entryKeys_, entryValues_, tmpEntryKeys_, tmpEntryValues_;
   std::unique_ptr<vk::Buffer> ranges_, image_, stops_, exposed_, exposureTotals_, adjoint_, fields_, targetStaging_, target_, groupTotals_, errorMax_, poseTotals_;

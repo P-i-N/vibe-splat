@@ -2,6 +2,8 @@
 // Pass 1 of a radix-sort pass: per-tile digit histogram.
 // Output layout is digit-major (hist[digit * numTiles + tile]) so that one
 // exclusive scan over the whole array yields every tile's scatter base.
+// Eight padded sub-histograms spread identical digits (such as 0xFF for culled
+// splats or 0x00 for high tile bits) across distinct shared-memory banks.
 #extension GL_GOOGLE_include_directive : require
 #include "radix_common.glsl"
 
@@ -10,21 +12,26 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Keys { uint keys[]; };
 layout(std430, binding = 1) writeonly buffer Hist { uint hist[]; };
 
-shared uint s_hist[RADIX_BUCKETS];
+shared uint s_hist[8][RADIX_BUCKETS + 1u];
 
 void main() {
   const uint lid = gl_LocalInvocationIndex;
   const uint tile = gl_WorkGroupID.x;
-  s_hist[lid] = 0;
+  const uint bank = lid & 7u;
+  for (uint b = 0u; b < 8u; ++b) {
+    s_hist[b][lid] = 0u;
+  }
   barrier();
 
   const uint base = tile * RADIX_TILE;
-  for (uint r = 0; r < RADIX_KEYS_PER_THREAD; ++r) {
+  for (uint r = 0u; r < RADIX_KEYS_PER_THREAD; ++r) {
     const uint i = base + r * RADIX_THREADS + lid;
     if (i < pc.count) {
-      atomicAdd(s_hist[(keys[i] >> pc.shift) & 0xFFu], 1u);
+      atomicAdd(s_hist[bank][(keys[i] >> pc.shift) & 0xFFu], 1u);
     }
   }
   barrier();
-  hist[lid * pc.numTiles + tile] = s_hist[lid];
+  hist[lid * pc.numTiles + tile] =
+      (s_hist[0][lid] + s_hist[1][lid]) + (s_hist[2][lid] + s_hist[3][lid]) +
+      (s_hist[4][lid] + s_hist[5][lid]) + (s_hist[6][lid] + s_hist[7][lid]);
 }

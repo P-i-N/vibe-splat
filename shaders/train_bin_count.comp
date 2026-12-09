@@ -2,6 +2,8 @@
 // Forward pass, step 2: after the depth sort, how many tile entries each splat
 // needs, in depth order. An exclusive scan of this then gives every splat a
 // slot range, so entries can be written in parallel and still be in depth order.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 #include "train_types.glsl"
 
@@ -17,22 +19,27 @@ layout(push_constant) uniform Push { uint count; uint gridW; uint gridH; } pc;
 
 void main() {
   const uint r = gl_GlobalInvocationID.x;
-  if (r >= pc.count) {
-    return;
-  }
-  if (keys[r] == INVISIBLE) {
-    coverage[r] = 0u;
-    return;
-  }
-  const TrainSplat s = splats[values[r]];
-  const uvec4 t = splat_tiles(s, uvec2(pc.gridW, pc.gridH));
+  uint vis = 0u;
   uint n = 0u;
-  for (uint y = t.y; y <= t.w; ++y) {
-    for (uint x = t.x; x <= t.z; ++x) {
-      n += splat_reaches_tile(s, x, y) ? 1u : 0u;
+  if (r < pc.count) {
+    if (keys[r] != INVISIBLE) {
+      const TrainSplat s = splats[values[r]];
+      const uvec4 t = splat_tiles(s, uvec2(pc.gridW, pc.gridH));
+      const SplatTileScan scan = prepare_tile_scan(s);
+      for (uint y = t.y; y <= t.w; ++y) {
+        uint tx0, tx1;
+        if (splat_row_tiles(s, scan, y, t.x, t.z, tx0, tx1)) {
+          n += tx1 - tx0 + 1u;
+        }
+      }
+      vis = 1u;
     }
+    coverage[r] = n;
   }
-  coverage[r] = n;
-  atomicAdd(counters.visible, 1u);
-  atomicAdd(counters.total, n);
+  const uint subVis = subgroupAdd(vis);
+  const uint subTotal = subgroupAdd(n);
+  if (subgroupElect()) {
+    if (subVis > 0u) atomicAdd(counters.visible, subVis);
+    if (subTotal > 0u) atomicAdd(counters.total, subTotal);
+  }
 }

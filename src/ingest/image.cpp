@@ -146,26 +146,33 @@ RgbImage downscale_to_fit(RgbImage image, int maxSize) {
   const auto ys = make_spans(image.height, out.height);
 
   std::vector<float> row(static_cast<std::size_t>(image.width) * 3);
-  std::vector<float> accum(static_cast<std::size_t>(out.width) * 3);
+  const auto rowWidth = static_cast<std::size_t>(image.width) * 3;
   for (int y = 0; y < out.height; ++y) {
     const Span &sy = ys[static_cast<std::size_t>(y)];
-    std::fill(accum.begin(), accum.end(), 0.f);
+    std::fill(row.begin(), row.end(), 0.f);
     for (int sourceY = sy.first; sourceY <= sy.last; ++sourceY) {
       const float rowWeight = sourceY == sy.first ? sy.firstWeight : sourceY == sy.last ? sy.lastWeight : 1.f;
-      const std::uint8_t *src = image.pixels.data() + static_cast<std::size_t>(sourceY) * image.width * 3;
-      for (int x = 0; x < out.width; ++x) {
-        const Span &sx = xs[static_cast<std::size_t>(x)];
-        float sum[3]{};
-        for (int sourceX = sx.first; sourceX <= sx.last; ++sourceX) {
-          const float w = sourceX == sx.first ? sx.firstWeight : sourceX == sx.last ? sx.lastWeight : 1.f;
-          for (int c = 0; c < 3; ++c) sum[c] += w * static_cast<float>(src[static_cast<std::size_t>(sourceX) * 3 + c]);
-        }
-        for (int c = 0; c < 3; ++c) accum[static_cast<std::size_t>(x) * 3 + c] += rowWeight * sum[c] / sx.total;
+      const std::uint8_t *src = image.pixels.data() + static_cast<std::size_t>(sourceY) * rowWidth;
+      for (std::size_t k = 0; k < rowWidth; ++k) {
+        row[k] += rowWeight * static_cast<float>(src[k]);
       }
     }
     std::uint8_t *dst = out.pixels.data() + static_cast<std::size_t>(y) * out.width * 3;
-    for (std::size_t i = 0; i < accum.size(); ++i) {
-      dst[i] = static_cast<std::uint8_t>(std::clamp(std::lround(accum[i] / sy.total), 0l, 255l));
+    const float invSyTotal = 1.f / sy.total;
+    for (int x = 0; x < out.width; ++x) {
+      const Span &sx = xs[static_cast<std::size_t>(x)];
+      float sum[3]{};
+      for (int sourceX = sx.first; sourceX <= sx.last; ++sourceX) {
+        const float w = sourceX == sx.first ? sx.firstWeight : sourceX == sx.last ? sx.lastWeight : 1.f;
+        const float *p = row.data() + static_cast<std::size_t>(sourceX) * 3;
+        sum[0] += w * p[0];
+        sum[1] += w * p[1];
+        sum[2] += w * p[2];
+      }
+      const float invArea = invSyTotal / sx.total;
+      for (int c = 0; c < 3; ++c) {
+        dst[static_cast<std::size_t>(x) * 3 + c] = static_cast<std::uint8_t>(std::clamp(std::lround(sum[c] * invArea), 0l, 255l));
+      }
     }
   }
   return out;

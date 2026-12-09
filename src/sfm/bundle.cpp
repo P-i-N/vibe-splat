@@ -71,9 +71,22 @@ bool project_point(const Lens &lens, const Eigen::Vector3d &c, Eigen::Vector2d &
 
 Eigen::Vector3d unproject_pixel(const Lens &lens, const Eigen::Vector2d &pixel) {
   const Eigen::Vector2d distorted((pixel.x() - lens.cx) / lens.f, (pixel.y() - lens.cy) / lens.f);
-  Eigen::Vector2d u = distorted;
-  for (int i = 0; i < 8; ++i) u = distorted / (1.0 + lens.k * u.squaredNorm());
-  return {u.x(), u.y(), 1.0};
+  const double kd2 = lens.k * distorted.squaredNorm();
+  if (std::abs(kd2) < 1e-16) return {distorted.x(), distorted.y(), 1.0};
+  const double maxScale = kd2 < 0.0 ? 0.999999 / std::sqrt(-3.0 * kd2) : 1e6;
+  double s = std::min(1.0, maxScale);
+  for (int i = 0; i < 6; ++i) {
+    const double s2 = s * s;
+    const double deriv = 1.0 + 3.0 * kd2 * s2;
+    if (std::abs(deriv) < 1e-12) break;
+    const double next = std::clamp(s - (s * (1.0 + kd2 * s2) - 1.0) / deriv, 0.0, maxScale);
+    if (std::abs(next - s) < 1e-15) {
+      s = next;
+      break;
+    }
+    s = next;
+  }
+  return {distorted.x() * s, distorted.y() * s, 1.0};
 }
 
 BundleResult bundle_adjust(std::vector<Lens> &lenses, std::vector<BundleView> &views, std::vector<Eigen::Vector3d> &points,
@@ -145,6 +158,7 @@ BundleResult bundle_adjust(std::vector<Lens> &lenses, std::vector<BundleView> &v
   std::vector<char> untouched(threads, 1); // Per thread: its sums still need zeroing this iteration
 
   // Everything the point update needs later, stored per point / per observation.
+  std::vector<Eigen::Matrix3d> Vraw(points.size());
   std::vector<Eigen::Matrix3d> Vinv(points.size());
   std::vector<Eigen::Vector3d> gPoint(points.size());
   std::vector<Block> blocks(observations.size());
@@ -208,9 +222,14 @@ BundleResult bundle_adjust(std::vector<Lens> &lenses, std::vector<BundleView> &v
         if (block.offset[0] >= 0) rhs.segment<6>(block.offset[0]) -= block.g.head<6>();
         if (block.offset[1] >= 0) rhs.segment<2>(block.offset[1]) -= block.g.tail<2>();
       }
+      // Sort own by view so the upper-triangle Schur complement loop runs j >= i with no branch.
+      if (!std::is_sorted(own, own + count, [](const Block &a, const Block &b) { return a.view < b.view; })) {
+        std::sort(own, own + count, [](const Block &a, const Block &b) { return a.view < b.view; });
+      }
       blockCount[p] = count;
 
       // Marginalise this point. Its damping belongs here, before inversion.
+      Vraw[p] = V;
       V.diagonal() *= 1.0 + lambda;
       V.diagonal().array() += 1e-12;
       const Eigen::Matrix3d inverse = V.inverse();
@@ -222,44 +241,53 @@ BundleResult bundle_adjust(std::vector<Lens> &lenses, std::vector<BundleView> &v
         const Eigen::Matrix<double, 8, 1> toRhs = WaVinv * gp;
         if (a.offset[0] >= 0) rhs.segment<6>(a.offset[0]) += toRhs.head<6>();
         if (a.offset[1] >= 0) rhs.segment<2>(a.offset[1]) += toRhs.tail<2>();
-        for (int j = 0; j < count; ++j) {
+        for (int j = i; j < count; ++j) {
           const Block &b = own[j];
-          if (b.view >= a.view) add(a.view, b.view, -(WaVinv * b.W));
+          add(a.view, b.view, -(WaVinv * b.W));
         }
       }
     });
 
+    const auto accumulate_partials = [&](Eigen::MatrixXd &matS, Eigen::VectorXd &vecRhs) {
+      bool anyTouched = false;
+      for (unsigned t = 0; t < threads; ++t) {
+        if (untouched[t]) continue;
+        vecRhs += partialRhs[t];
+        if (!anyTouched) {
+          if (t > 0) partial[0] = partial[t];
+          anyTouched = true;
+        } else if (t > 0) {
+          for (std::size_t k = 0; k < pairs.size(); ++k) partial[0][k] += partial[t][k];
+        }
+      }
+      if (!anyTouched) return;
+      const auto scatter = [&](int a, int aLen, int b, int bLen, const PairBlock &value, int aFrom, int bFrom) {
+        if (a < 0 || b < 0) return;
+        matS.block(a, b, aLen, bLen).noalias() += value.block(aFrom, bFrom, aLen, bLen);
+      };
+      for (std::size_t k = 0; k < pairs.size(); ++k) {
+        const PairBlock &sum = partial[0][k];
+        const auto [viewA, viewB] = pairs[k];
+        const int a = viewOffset[static_cast<std::size_t>(viewA)], b = viewOffset[static_cast<std::size_t>(viewB)];
+        const int la = lensOffset[static_cast<std::size_t>(views[static_cast<std::size_t>(viewA)].lens)];
+        const int lb = lensOffset[static_cast<std::size_t>(views[static_cast<std::size_t>(viewB)].lens)];
+        scatter(a, 6, b, 6, sum, 0, 0);
+        scatter(a, 6, lb, 2, sum, 0, 6);
+        scatter(la, 2, b, 6, sum, 6, 0);
+        scatter(la, 2, lb, 2, sum, 6, 6);
+        if (viewA != viewB) {
+          const PairBlock mirrored = sum.transpose();
+          scatter(b, 6, a, 6, mirrored, 0, 0);
+          scatter(b, 6, la, 2, mirrored, 0, 6);
+          scatter(lb, 2, a, 6, mirrored, 6, 0);
+          scatter(lb, 2, la, 2, mirrored, 6, 6);
+        }
+      }
+    };
+
     Eigen::MatrixXd S = Eigen::MatrixXd::Zero(size, size);
     Eigen::VectorXd rhs = Eigen::VectorXd::Zero(size);
-    for (unsigned t = 0; t < threads; ++t) {
-      if (untouched[t]) continue;
-      rhs += partialRhs[t];
-      if (t > 0) {
-        for (std::size_t k = 0; k < pairs.size(); ++k) partial[0][k] += partial[t][k];
-      }
-    }
-    const auto scatter = [&](int a, int aLen, int b, int bLen, const PairBlock &value, int aFrom, int bFrom) {
-      if (a < 0 || b < 0) return;
-      S.block(a, b, aLen, bLen).noalias() += value.block(aFrom, bFrom, aLen, bLen);
-    };
-    for (std::size_t k = 0; k < pairs.size(); ++k) {
-      const PairBlock &sum = partial[0][k];
-      const auto [viewA, viewB] = pairs[k];
-      const int a = viewOffset[static_cast<std::size_t>(viewA)], b = viewOffset[static_cast<std::size_t>(viewB)];
-      const int la = lensOffset[static_cast<std::size_t>(views[static_cast<std::size_t>(viewA)].lens)];
-      const int lb = lensOffset[static_cast<std::size_t>(views[static_cast<std::size_t>(viewB)].lens)];
-      scatter(a, 6, b, 6, sum, 0, 0);
-      scatter(a, 6, lb, 2, sum, 0, 6);
-      scatter(la, 2, b, 6, sum, 6, 0);
-      scatter(la, 2, lb, 2, sum, 6, 6);
-      if (viewA != viewB) {
-        const PairBlock mirrored = sum.transpose();
-        scatter(b, 6, a, 6, mirrored, 0, 0);
-        scatter(b, 6, la, 2, mirrored, 0, 6);
-        scatter(lb, 2, a, 6, mirrored, 6, 0);
-        scatter(lb, 2, la, 2, mirrored, 6, 6);
-      }
-    }
+    accumulate_partials(S, rhs);
 
     // Weak priors keep f and k sensible when the scene cannot determine them.
     if (options.refineLenses) {
@@ -280,6 +308,40 @@ BundleResult bundle_adjust(std::vector<Lens> &lenses, std::vector<BundleView> &v
     // Try steps until one lowers the cost.
     bool improved = false;
     for (int attempt = 0; attempt < 8 && !improved; ++attempt) {
+      if (attempt > 0) {
+        // Update point damping in V^{-1} and the Schur complement to match the new lambda.
+        std::fill(untouched.begin(), untouched.end(), 1);
+        parallel_for_threaded(points.size(), threads, [&](unsigned thread, std::size_t p) {
+          std::vector<PairBlock> &sums = partial[thread];
+          Eigen::VectorXd &r = partialRhs[thread];
+          if (untouched[thread]) {
+            for (PairBlock &sum : sums) sum.setZero();
+            r.setZero();
+            untouched[thread] = 0;
+          }
+          Eigen::Matrix3d V = Vraw[p];
+          V.diagonal() *= 1.0 + lambda;
+          V.diagonal().array() += 1e-12;
+          const Eigen::Matrix3d nextInv = V.inverse();
+          const Eigen::Matrix3d deltaInv = Vinv[p] - nextInv;
+          Vinv[p] = nextInv;
+          const Block *own = blocks.data() + observationStart[p];
+          const int count = blockCount[p];
+          const Eigen::Vector3d &gp = gPoint[p];
+          for (int i = 0; i < count; ++i) {
+            const Block &a = own[i];
+            const Eigen::Matrix<double, 8, 3> WaDelta = a.W.transpose() * deltaInv;
+            const Eigen::Matrix<double, 8, 1> toRhs = WaDelta * gp;
+            if (a.offset[0] >= 0) r.segment<6>(a.offset[0]) -= toRhs.head<6>();
+            if (a.offset[1] >= 0) r.segment<2>(a.offset[1]) -= toRhs.tail<2>();
+            for (int j = i; j < count; ++j) {
+              const Block &b = own[j];
+              sums[static_cast<std::size_t>(pairIndex[static_cast<std::size_t>(a.view) * views.size() + static_cast<std::size_t>(b.view)])].noalias() += WaDelta * b.W;
+            }
+          }
+        });
+        accumulate_partials(S, rhs);
+      }
       Eigen::VectorXd step = Eigen::VectorXd::Zero(size);
       if (size > 0) {
         Eigen::MatrixXd damped = S;
@@ -351,7 +413,18 @@ BundleResult bundle_adjust(std::vector<Lens> &lenses, std::vector<BundleView> &v
 
 void refine_pose(const Lens &lens, Pose &pose, const std::vector<Eigen::Vector3d> &points,
                  const std::vector<Eigen::Vector2d> &pixels) {
-  for (int iteration = 0; iteration < 8; ++iteration) {
+  const auto pose_cost = [&](const Pose &candidate) {
+    double total = 0.0;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+      Eigen::Vector2d pixel;
+      const double norm = project_point(lens, candidate.R * points[i] + candidate.t, pixel) ? (pixel - pixels[i]).norm() : 1000.0;
+      total += huber_cost(norm, 2.0);
+    }
+    return total;
+  };
+  double cost = pose_cost(pose);
+  double lambda = 1e-4;
+  for (int iteration = 0; iteration < 10; ++iteration) {
     Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
     Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
     for (std::size_t i = 0; i < points.size(); ++i) {
@@ -368,12 +441,31 @@ void refine_pose(const Lens &lens, Pose &pose, const std::vector<Eigen::Vector3d
       H.noalias() += w * J.transpose() * J;
       g.noalias() += w * J.transpose() * r;
     }
-    H.diagonal() *= 1.0 + 1e-6;
-    const Eigen::Matrix<double, 6, 1> step = H.ldlt().solve(-g);
-    if (!step.allFinite()) return;
-    pose.R = rotation_from_vector(step.head<3>()) * pose.R;
-    pose.t += step.tail<3>();
-    if (step.norm() < 1e-8) return;
+    bool accepted = false;
+    for (int attempt = 0; attempt < 5 && !accepted; ++attempt) {
+      Eigen::Matrix<double, 6, 6> damped = H;
+      damped.diagonal().array() += 1e-12;
+      damped.diagonal() *= 1.0 + lambda;
+      const Eigen::Matrix<double, 6, 1> step = damped.ldlt().solve(-g);
+      if (!step.allFinite()) {
+        lambda *= 10.0;
+        continue;
+      }
+      Pose candidate;
+      candidate.R = rotation_from_vector(step.head<3>()) * pose.R;
+      candidate.t = pose.t + step.tail<3>();
+      const double nextCost = pose_cost(candidate);
+      if (std::isfinite(nextCost) && nextCost < cost) {
+        pose = candidate;
+        cost = nextCost;
+        lambda = std::max(lambda * 0.3, 1e-9);
+        accepted = true;
+        if (step.norm() < 1e-8) return;
+      } else {
+        lambda *= 10.0;
+      }
+    }
+    if (!accepted) return;
   }
 }
 

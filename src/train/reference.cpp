@@ -507,12 +507,30 @@ ParameterGradients reference_gradients(const GaussianCloud &cloud, const Camera 
     }
   }
   // 3DGS-MCMC's penalties, on every Gaussian whether or not a pixel saw it.
-  if (options.opacityReg > 0.f || options.scaleReg > 0.f) {
-    const double n = static_cast<double>(cloud.size());
+  if (options.opacityReg > 0.f || options.scaleReg > 0.f || options.needleReg > 0.f) {
+    constexpr double kNeedleLogRatio = 2.48490665;
+    const double invN = 1.0 / static_cast<double>(cloud.size());
     for (std::size_t i = 0; i < cloud.size(); ++i) {
       const double o = 1.0 / (1.0 + std::exp(-static_cast<double>(cloud.opacities[i])));
-      out.opacities[i] += options.opacityReg / n * o * (1.0 - o);
-      for (std::size_t a = 0; a < 3; ++a) out.scales[i * 3 + a] += options.scaleReg / n * std::exp(static_cast<double>(cloud.scales[i * 3 + a]));
+      out.opacities[i] += options.opacityReg * invN * o * (1.0 - o);
+      for (std::size_t a = 0; a < 3; ++a) out.scales[i * 3 + a] += options.scaleReg * invN * std::exp(static_cast<double>(cloud.scales[i * 3 + a]));
+      if (options.needleReg > 0.f) {
+        const double l[3] = {cloud.scales[i * 3], cloud.scales[i * 3 + 1], cloud.scales[i * 3 + 2]};
+        std::size_t maxA = 0;
+        if (l[1] > l[maxA]) maxA = 1;
+        if (l[2] > l[maxA]) maxA = 2;
+        std::size_t minA = 0;
+        if (l[1] <= l[minA] && 1 != maxA) minA = 1;
+        if (l[2] <= l[minA] && 2 != maxA) minA = 2;
+        if (minA == maxA) minA = (maxA + 1) % 3;
+        const std::size_t midA = 3 - maxA - minA;
+        const double excess = l[maxA] - l[midA] - kNeedleLogRatio;
+        if (excess > 0.0) {
+          const double gNeedle = (options.needleReg * invN) * excess;
+          out.scales[i * 3 + maxA] += gNeedle;
+          out.scales[i * 3 + midA] -= gNeedle;
+        }
+      }
     }
   }
   return out;

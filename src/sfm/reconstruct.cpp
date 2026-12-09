@@ -170,14 +170,17 @@ public:
   }
 
   void finish() {
-    // A generous threshold is right while poses are rough. Once they are good,
-    // what still misses by a few pixels is wrong: typically a false corner,
-    // where edges at different depths cross. Left in, those bias everything.
-    for (const double threshold : {kPointThresholdPixels, kFinalThresholdPixels, kFinalThresholdPixels}) {
-      const BundleResult result = bundle(true, 40, 1e-6);
-      filter(threshold);
-      std::println("  final bundle adjustment: {:.3f} -> {:.3f} px RMS in {} iterations", result.initialRms, result.finalRms, result.iterations);
-    }
+    // A generous threshold is right while poses are rough. Once the global
+    // model and lens parameters settle, re-activate any observations that now
+    // agree, drop outliers above kFinalThresholdPixels, and solve once more.
+    const BundleResult first = bundle(true, 40, 1e-6);
+    complete_tracks(kPointThresholdPixels);
+    filter(kFinalThresholdPixels);
+    std::println("  final bundle adjustment: {:.3f} -> {:.3f} px RMS in {} iterations", first.initialRms, first.finalRms, first.iterations);
+    const BundleResult second = bundle(true, 40, 1e-6);
+    complete_tracks(kFinalThresholdPixels);
+    filter(kFinalThresholdPixels);
+    std::println("  final bundle adjustment: {:.3f} -> {:.3f} px RMS in {} iterations", second.initialRms, second.finalRms, second.iterations);
   }
 
   [[nodiscard]] std::size_t registered_count() const {
@@ -297,18 +300,58 @@ private:
       }
       if (partner == nullptr) continue;
 
-      const Eigen::Vector3d point = triangulate({ownPose, *poses_[static_cast<std::size_t>(partner->image)]}, {ownBearing, partnerBearing});
+      Eigen::Vector3d point = triangulate({ownPose, *poses_[static_cast<std::size_t>(partner->image)]}, {ownBearing, partnerBearing});
       if (!point.allFinite()) continue;
       int active = 0;
+      double totalError = 0.0;
+      std::vector<Pose> multiPoses;
+      std::vector<Eigen::Vector3d> multiBearings;
       for (const Observation &o : track.observations) {
-        if (poses_[static_cast<std::size_t>(o.image)] && error_pixels(o, point) < kPointThresholdPixels) ++active;
+        if (!poses_[static_cast<std::size_t>(o.image)]) continue;
+        const double err = error_pixels(o, point);
+        if (err < kPointThresholdPixels) {
+          ++active;
+          totalError += err;
+          multiPoses.push_back(*poses_[static_cast<std::size_t>(o.image)]);
+          multiBearings.push_back(unproject_pixel(lens_of(o.image), pixel_of(o)));
+        }
       }
       if (active < 2) continue;
+      if (active > 2) {
+        const Eigen::Vector3d refined = triangulate(multiPoses, multiBearings);
+        if (refined.allFinite()) {
+          int refinedActive = 0;
+          double refinedError = 0.0;
+          for (const Observation &o : track.observations) {
+            if (!poses_[static_cast<std::size_t>(o.image)]) continue;
+            const double err = error_pixels(o, refined);
+            if (err < kPointThresholdPixels) {
+              ++refinedActive;
+              refinedError += err;
+            }
+          }
+          if (refinedActive > active || (refinedActive == active && refinedError < totalError)) {
+            point = refined;
+          }
+        }
+      }
       for (Observation &o : track.observations) {
         o.active = poses_[static_cast<std::size_t>(o.image)] && error_pixels(o, point) < kPointThresholdPixels;
       }
       track.point = point;
       track.hasPoint = true;
+    }
+  }
+
+  // Re-activates observations on existing tracks that fit once poses and lenses have settled.
+  void complete_tracks(double threshold) {
+    for (Track &track : tracks_) {
+      if (!track.hasPoint) continue;
+      for (Observation &o : track.observations) {
+        if (!o.active && poses_[static_cast<std::size_t>(o.image)] && error_pixels(o, track.point) < threshold) {
+          o.active = true;
+        }
+      }
     }
   }
 
@@ -734,16 +777,18 @@ SfmReport run_sfm(const SfmOptions &options) {
     image.name = manifest.images[i].file;
     model.images[image.id] = std::move(image);
   }
+  std::array<std::vector<std::uint8_t>, 3> channelSamples;
   for (const Track &track : mapper.tracks()) {
     if (!track.hasPoint) continue;
     ColmapPoint point;
     point.id = model.points.size() + 1;
     point.position = {track.point.x(), track.point.y(), track.point.z()};
+    for (auto &ch : channelSamples) ch.clear();
     double errorSum = 0.0;
     for (const Observation &o : track.observations) {
       if (!o.active) continue;
       const Keypoint &k = features[static_cast<std::size_t>(o.image)].keypoints[static_cast<std::size_t>(o.feature)];
-      if (point.track.empty()) point.color = k.color;
+      for (std::size_t c = 0; c < 3; ++c) channelSamples[c].push_back(k.color[c]);
       ColmapImage &image = model.images.at(static_cast<std::uint32_t>(o.image + 1));
       point.track.push_back({image.id, static_cast<std::uint32_t>(image.observations.size())});
       image.observations.push_back({{k.x, k.y}, point.id});
@@ -751,6 +796,13 @@ SfmReport run_sfm(const SfmOptions &options) {
       Eigen::Vector2d pixel;
       if (project_point(mapper.lenses()[static_cast<std::size_t>(lensOfImage[static_cast<std::size_t>(o.image)])], pose.R * track.point + pose.t, pixel)) {
         errorSum += (pixel - Eigen::Vector2d(k.x, k.y)).norm();
+      }
+    }
+    if (!channelSamples[0].empty()) {
+      const auto mid = static_cast<std::ptrdiff_t>(channelSamples[0].size() / 2);
+      for (std::size_t c = 0; c < 3; ++c) {
+        std::nth_element(channelSamples[c].begin(), channelSamples[c].begin() + mid, channelSamples[c].end());
+        point.color[c] = channelSamples[c][static_cast<std::size_t>(mid)];
       }
     }
     point.error = errorSum / static_cast<double>(point.track.size());

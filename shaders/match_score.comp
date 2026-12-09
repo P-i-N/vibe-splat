@@ -5,8 +5,9 @@
 // packed 4x8-bit dot instructions.
 //
 // A thread owns one row of A and tracks its best and second best match in B.
-// B's best row of A goes through atomicMax on a word packing the score above
-// the inverted index, so the highest score wins and ties go to the lowest row.
+// B's best row of A within each 64-descriptor tile is reduced in shared memory
+// first and flushed with at most one global atomicMax per B descriptor per tile,
+// cutting global atomic contention by >64x.
 // One dispatch handles a batch of pairs: gl_WorkGroupID.y picks the pair.
 #extension GL_EXT_integer_dot_product : require
 
@@ -33,6 +34,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 shared uint tile[TILE * STRIDE];
+shared uint s_bestB[TILE];
 
 void main() {
   const Pair pair = pairs[gl_WorkGroupID.y];
@@ -47,38 +49,53 @@ void main() {
     for (uint k = 0u; k < WORDS; ++k) a[k] = words[base + k];
   }
   uint first = 0u, second = 0u, firstIndex = 0xFFFFu;
+  const uint invRowA = 0xFFFFu - i;
 
   for (uint tileStart = 0u; tileStart < pair.countB; tileStart += TILE) {
     barrier();
+    s_bestB[local] = 0u;
     for (uint k = 0u; k < WORDS; ++k) {
       const uint index = local + k * TILE; // Consecutive threads read consecutive words
-      const uint t = index / WORDS, w = index % WORDS;
+      const uint t = index >> 5u, w = index & 31u;
       const uint j = tileStart + t;
       tile[t * STRIDE + w] = j < pair.countB ? words[(pair.offsetB + j) * WORDS + w] : 0u;
     }
     barrier();
-    if (!inRange) continue;
-    const uint count = min(TILE, pair.countB - tileStart);
-    for (uint step = 0u; step < count; ++step) {
-      // Threads start at different descriptors so their atomics do not collide.
-      const uint t = (step + local) % count;
-      const uint row = t * STRIDE;
-      uint dot = 0u;
-      for (uint k = 0u; k < WORDS; ++k) dot += dotPacked4x8EXT(a[k], tile[row + k]);
-      // At most 255^2 for unit vectors; halved to be safe in 16 bits with rounding.
-      const uint score = min(dot >> 1u, 0xFFFFu);
-      const uint j = tileStart + t;
-      if (score > first) {
-        second = first;
-        first = score;
-        firstIndex = j;
-      } else if (score == first) {
-        second = first;
-        firstIndex = min(firstIndex, j);
-      } else if (score > second) {
-        second = score;
+    if (inRange) {
+      const uint count = min(TILE, pair.countB - tileStart);
+      uint t = local % count;
+      for (uint step = 0u; step < count; ++step) {
+        // Threads start at different descriptors so their shared atomics do not collide.
+        const uint row = t * STRIDE;
+        uint dot = 0u;
+        for (uint k = 0u; k < WORDS; ++k) dot += dotPacked4x8EXT(a[k], tile[row + k]);
+        // At most 255^2 for unit vectors; halved to be safe in 16 bits with rounding.
+        const uint score = min(dot >> 1u, 0xFFFFu);
+        const uint j = tileStart + t;
+        if (score > first) {
+          second = first;
+          first = score;
+          firstIndex = j;
+        } else if (score == first) {
+          second = first;
+          firstIndex = min(firstIndex, j);
+        } else if (score > second) {
+          second = score;
+        }
+        const uint packed = (score << 16u) | invRowA;
+        if (packed > s_bestB[t]) {
+          atomicMax(s_bestB[t], packed);
+        }
+        if (++t == count) t = 0u;
       }
-      atomicMax(bestB[outB + j], (score << 16u) | (0xFFFFu - i));
+    }
+    barrier();
+    const uint j = tileStart + local;
+    if (j < pair.countB) {
+      const uint tileBest = s_bestB[local];
+      if (tileBest > bestB[outB + j]) {
+        atomicMax(bestB[outB + j], tileBest);
+      }
     }
   }
   if (inRange) bestA[outB + i] = uvec4(first, second, firstIndex, 0u);

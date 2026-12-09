@@ -4,7 +4,7 @@
 #ifndef WORKGROUP_SUM_GLSL
 #define WORKGROUP_SUM_GLSL
 
-shared float workgroupSumPartials[32];
+shared float workgroupSumPartials[128];
 
 float workgroup_sum(float value) {
   const float partial = subgroupAdd(value);

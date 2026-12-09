@@ -47,6 +47,52 @@ uvec4 splat_pixels(TrainSplat s, uvec4 tilePixels) {
                min(uint(high.x) + 1u, tilePixels.z), min(uint(high.y) + 1u, tilePixels.w));
 }
 
+// Precomputed ellipse scanline parameters for splat_row_tiles().
+struct SplatTileScan {
+  float limit;
+  float invQx;
+  float slopeX;
+  float detOverQx;
+  float dyRight;
+};
+
+SplatTileScan prepare_tile_scan(TrainSplat s) {
+  const vec3 q = s.conicOpacity.xyz;
+  const float detQ = max(q.x * q.z - q.y * q.y, 1e-12);
+  const float limit = max(2.0 * log(255.0 * s.conicOpacity.w), 0.0) * 1.001 + 1e-3;
+  const float dxExt = sqrt(limit * q.z / detQ);
+  SplatTileScan scan;
+  scan.limit = limit;
+  scan.invQx = 1.0 / q.x;
+  scan.slopeX = -q.y * scan.invQx;
+  scan.detOverQx = detQ * scan.invQx;
+  scan.dyRight = -(q.y / q.z) * dxExt;
+  return scan;
+}
+
+// Exact inclusive column range [tx0, tx1] within [minTx, maxTx] of tiles on
+// row `ty` whose pixel-centre square intersects the splat's 1/255 ellipse.
+bool splat_row_tiles(TrainSplat s, SplatTileScan scan, uint ty, uint minTx, uint maxTx, out uint tx0, out uint tx1) {
+  const float lowY = float(ty * TILE_SIZE) + 0.5 - s.center.y;
+  const float highY = lowY + float(TILE_SIZE - 1u);
+  const float nearY = clamp(0.0, lowY, highY);
+  if (scan.detOverQx * nearY * nearY > scan.limit) {
+    return false;
+  }
+  const float yR = clamp(scan.dyRight, lowY, highY);
+  const float yL = clamp(-scan.dyRight, lowY, highY);
+  const float maxDx = scan.slopeX * yR + sqrt(max(0.0, scan.limit - scan.detOverQx * yR * yR) * scan.invQx);
+  const float minDx = scan.slopeX * yL - sqrt(max(0.0, scan.limit - scan.detOverQx * yL * yL) * scan.invQx);
+  const int lo = max(int(minTx), int(ceil((s.center.x + minDx - 15.5 - 1e-4) / float(TILE_SIZE))));
+  const int hi = min(int(maxTx), int(floor((s.center.x + maxDx - 0.5 + 1e-4) / float(TILE_SIZE))));
+  if (lo > hi) {
+    return false;
+  }
+  tx0 = uint(lo);
+  tx1 = uint(hi);
+  return true;
+}
+
 // Whether a splat reaches any pixel centre of a tile, by the rule of
 // splat_at(): q = -2 power = d^T conic d must stay within 2 log(255 opacity).
 // The bounding box of that ellipse covers many tiles it misses, mostly along
@@ -74,6 +120,38 @@ bool splat_reaches_tile(TrainSplat s, uint tx, uint ty) {
   }
   // A little slack, so that rounding never loses a pixel splat_at() would take.
   return least <= reach * 1.001 + 1e-3;
+}
+
+// Evaluates a splat at a precomputed pixel centre (float(x) + 0.5, float(y) + 0.5).
+// Uses s.extent (already capped at radius in train_preprocess.comp) for tight
+// rejection without per-splat integer box conversions.
+bool splat_at_pixel_exp(TrainSplat s, vec2 pixel, out vec2 d, out float expPower, out float alpha) {
+  d = pixel - s.center;
+  if (abs(d.x) > s.extent.x || abs(d.y) > s.extent.y) {
+    return false;
+  }
+  const vec3 q = s.conicOpacity.xyz;
+  const float power = -0.5 * (q.x * d.x * d.x + q.z * d.y * d.y) - q.y * d.x * d.y;
+  if (power > 0.0) {
+    return false;
+  }
+  expPower = exp(power);
+  alpha = min(0.99, s.conicOpacity.w * expPower);
+  return alpha >= 1.0 / 255.0;
+}
+
+bool splat_at_pixel(TrainSplat s, vec2 pixel, out vec2 d, out float power, out float alpha) {
+  d = pixel - s.center;
+  if (abs(d.x) > s.extent.x || abs(d.y) > s.extent.y) {
+    return false;
+  }
+  const vec3 q = s.conicOpacity.xyz;
+  power = -0.5 * (q.x * d.x * d.x + q.z * d.y * d.y) - q.y * d.x * d.y;
+  if (power > 0.0) {
+    return false;
+  }
+  alpha = min(0.99, s.conicOpacity.w * exp(power));
+  return alpha >= 1.0 / 255.0;
 }
 
 // Evaluates a splat at a pixel. False if the pixel gets nothing from it. The

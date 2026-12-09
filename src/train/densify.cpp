@@ -16,6 +16,21 @@ constexpr float kSplitShrink = 1.6f; // From the paper
 
 float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
 
+float logit_clamped(double p) {
+  const double c = std::clamp(p, 1e-6, 1.0 - 1e-6);
+  return static_cast<float>(std::log(c / (1.0 - c)));
+}
+
+// Preserves composited transmittance (1 - alpha')^2 = 1 - alpha across two
+// overlapping copies at the moment of cloning, while never dropping below the
+// pruning floor.
+float clone_opacity_logit(float oldLogit, float pruneOpacity) {
+  const double alpha = 1.0 / (1.0 + std::exp(-static_cast<double>(oldLogit)));
+  const double conserved = 1.0 - std::sqrt(std::max(0.0, 1.0 - alpha));
+  const double floorAlpha = std::min(alpha, 1.5 * static_cast<double>(pruneOpacity));
+  return logit_clamped(std::max(conserved, floorAlpha));
+}
+
 void append_copy(GaussianCloud &to, const GaussianCloud &from, std::size_t i) {
   const auto floats = static_cast<std::size_t>(3 * from.shCoeffs());
   to.positions.insert(to.positions.end(), from.positions.begin() + static_cast<std::ptrdiff_t>(i * 3),
@@ -56,16 +71,21 @@ void rotation_of(const GaussianCloud &cloud, std::size_t i, float R[3][3]) {
   std::copy(&M[0][0], &M[0][0] + 9, &R[0][0]);
 }
 
-// A sample from the Gaussian itself: rotated standard normal, scaled.
-void sample_position(const GaussianCloud &cloud, std::size_t i, std::mt19937 &rng, float out[3]) {
+// A rotated standard-normal offset from the Gaussian's own covariance,
+// winsorised at 2.5 sigma (retaining ~98.9% marginal std while preventing rare
+// 4-sigma outlier throws into empty space); returns ||u||^2.
+float sample_offset(const GaussianCloud &cloud, std::size_t i, std::mt19937 &rng, float delta[3]) {
   std::normal_distribution<float> normal(0.f, 1.f);
-  const float local[3] = {normal(rng) * std::exp(cloud.scales[i * 3]), normal(rng) * std::exp(cloud.scales[i * 3 + 1]),
-                          normal(rng) * std::exp(cloud.scales[i * 3 + 2])};
+  const float u[3] = {std::clamp(normal(rng), -2.5f, 2.5f), std::clamp(normal(rng), -2.5f, 2.5f),
+                      std::clamp(normal(rng), -2.5f, 2.5f)};
+  const float local[3] = {u[0] * std::exp(cloud.scales[i * 3]), u[1] * std::exp(cloud.scales[i * 3 + 1]),
+                          u[2] * std::exp(cloud.scales[i * 3 + 2])};
   float R[3][3];
   rotation_of(cloud, i, R);
   for (std::size_t r = 0; r < 3; ++r) {
-    out[r] = cloud.positions[i * 3 + r] + R[r][0] * local[0] + R[r][1] * local[1] + R[r][2] * local[2];
+    delta[r] = R[r][0] * local[0] + R[r][1] * local[1] + R[r][2] * local[2];
   }
+  return u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
 }
 
 // Removes the given share of Gaussians, those with the highest keys first,
@@ -178,23 +198,31 @@ DensifyResult densify_cloud(const GaussianCloud &cloud, const DensifyStats &stat
     candidates.resize(room);
     std::sort(candidates.begin(), candidates.end());
   }
-  // With the edge-aware score, a candidate splits with probability
-  // score / best, unless no candidate touched an edge at all.
-  if (options.edgeSplit) {
-    const auto score = [&](std::size_t i) { return i < stats.edgeScore.size() ? stats.edgeScore[i] : 0.f; };
-    float best = 0.f;
-    for (const std::size_t i : candidates) best = std::max(best, score(i));
-    if (best > 0.f) {
+  // With the edge-aware score, normalize by per-view pixel contribution (when
+  // collected) and rank against the 90th percentile so one oversized edge
+  // Gaussian cannot starve the rest of the cloud.
+  if (options.edgeSplit && !candidates.empty()) {
+    const bool hasContribution = stats.contribution.size() == n;
+    const auto score = [&](std::size_t i) {
+      if (i >= stats.edgeScore.size()) return 0.f;
+      const float rawScore = stats.edgeScore[i];
+      if (!hasContribution || stats.visits[i] <= 0.f) return rawScore;
+      return rawScore / std::max(stats.contribution[i] / stats.visits[i], 1.f);
+    };
+    std::vector<float> scores;
+    scores.reserve(candidates.size());
+    for (const std::size_t i : candidates) scores.push_back(score(i));
+    const auto p90 = scores.begin() + static_cast<std::ptrdiff_t>((scores.size() - 1) * 9 / 10);
+    std::nth_element(scores.begin(), p90, scores.end());
+    const float reference = *p90;
+    if (reference > 0.f) {
       std::uniform_real_distribution<float> draw(0.f, 1.f);
-      std::erase_if(candidates, [&](std::size_t i) { return draw(rng) > score(i) / best; });
+      std::erase_if(candidates, [&](std::size_t i) { return score(i) < reference && draw(rng) > score(i) / reference; });
     }
   }
   for (const std::size_t i : candidates) {
-    if (options.edgeSplit) {
-      actions[i] = Action::LongAxis;
-      ++result.split;
-    } else if (largest_of(i) > options.denseScale) {
-      actions[i] = Action::Split;
+    if (largest_of(i) > options.denseScale) {
+      actions[i] = options.edgeSplit ? Action::LongAxis : Action::Split;
       ++result.split;
     } else {
       actions[i] = Action::Clone;
@@ -264,24 +292,40 @@ DensifyResult densify_cloud(const GaussianCloud &cloud, const DensifyStats &stat
   // Survivors first, in their order; then what is new.
   for (std::size_t i = 0; i < n; ++i) {
     if (actions[i] == Action::Keep || actions[i] == Action::Clone) {
+      const std::size_t at = out.size();
       append_copy(out, cloud, i);
+      if (actions[i] == Action::Clone) {
+        out.opacities[at] = clone_opacity_logit(cloud.opacities[i], options.pruneOpacity);
+      }
       result.source.push_back(static_cast<std::int64_t>(i));
     }
   }
   for (std::size_t i = 0; i < n; ++i) {
     if (actions[i] == Action::Clone) {
+      const std::size_t at = out.size();
       append_copy(out, cloud, i);
+      out.opacities[at] = clone_opacity_logit(cloud.opacities[i], options.pruneOpacity);
       result.source.push_back(-1);
     } else if (actions[i] == Action::Split) {
-      for (int child = 0; child < 2; ++child) {
+      // Antithetic pair: each child still follows the parent's Gaussian
+      // marginally, while their centre of mass stays on the parent and their
+      // initial opacity smoothly accounts for how much the pair overlaps.
+      float delta[3];
+      const float normSq = sample_offset(cloud, i, rng, delta);
+      const double alpha = 1.0 / (1.0 + std::exp(-static_cast<double>(cloud.opacities[i])));
+      const double conserved = 1.0 - std::sqrt(std::max(0.0, 1.0 - alpha));
+      const double overlap = std::exp(-0.5 * static_cast<double>(normSq));
+      const double floorAlpha = std::min(alpha, 1.5 * static_cast<double>(options.pruneOpacity));
+      const float childLogit = logit_clamped(std::max((1.0 - overlap) * alpha + overlap * conserved, floorAlpha));
+      const float logShrink = std::log(kSplitShrink);
+      for (const float sign : {1.f, -1.f}) {
         const std::size_t at = out.size();
         append_copy(out, cloud, i);
-        float position[3];
-        sample_position(cloud, i, rng, position);
         for (std::size_t a = 0; a < 3; ++a) {
-          out.positions[at * 3 + a] = position[a];
-          out.scales[at * 3 + a] -= std::log(kSplitShrink);
+          out.positions[at * 3 + a] = cloud.positions[i * 3 + a] + sign * delta[a];
+          out.scales[at * 3 + a] -= logShrink;
         }
+        out.opacities[at] = childLogit;
         result.source.push_back(-1);
       }
     } else if (actions[i] == Action::LongAxis) {

@@ -78,6 +78,7 @@ Plane blur(const Plane &source, float sigma) {
   for (float &k : kernel) k /= total;
 
   const int w = source.width, h = source.height;
+  const float k0 = kernel[static_cast<std::size_t>(radius)];
   Plane horizontal(w, h);
   std::vector<float> padded(static_cast<std::size_t>(w + 2 * radius));
   for (int y = 0; y < h; ++y) {
@@ -86,20 +87,25 @@ Plane blur(const Plane &source, float sigma) {
     std::fill_n(padded.begin(), radius, in[0]);
     std::fill_n(padded.begin() + radius + w, radius, in[w - 1]);
     float *out = horizontal.values.data() + static_cast<std::size_t>(y) * w;
-    std::fill_n(out, w, 0.f);
-    for (int i = 0; i < 2 * radius + 1; ++i) {
-      const float k = kernel[static_cast<std::size_t>(i)];
-      const float *shifted = padded.data() + i;
-      for (int x = 0; x < w; ++x) out[x] += k * shifted[x];
+    const float *center = padded.data() + radius;
+    for (int x = 0; x < w; ++x) out[x] = k0 * center[x];
+    for (int d = 1; d <= radius; ++d) {
+      const float k = kernel[static_cast<std::size_t>(radius + d)];
+      const float *left = padded.data() + (radius - d);
+      const float *right = padded.data() + (radius + d);
+      for (int x = 0; x < w; ++x) out[x] += k * (left[x] + right[x]);
     }
   }
   Plane out(w, h);
   for (int y = 0; y < h; ++y) {
     float *column = out.values.data() + static_cast<std::size_t>(y) * w;
-    for (int i = -radius; i <= radius; ++i) {
-      const float k = kernel[static_cast<std::size_t>(i + radius)];
-      const float *row = horizontal.values.data() + static_cast<std::size_t>(std::clamp(y + i, 0, h - 1)) * w;
-      for (int x = 0; x < w; ++x) column[x] += k * row[x];
+    const float *centerRow = horizontal.values.data() + static_cast<std::size_t>(y) * w;
+    for (int x = 0; x < w; ++x) column[x] = k0 * centerRow[x];
+    for (int d = 1; d <= radius; ++d) {
+      const float k = kernel[static_cast<std::size_t>(radius + d)];
+      const float *rowA = horizontal.values.data() + static_cast<std::size_t>(std::max(y - d, 0)) * w;
+      const float *rowB = horizontal.values.data() + static_cast<std::size_t>(std::min(y + d, h - 1)) * w;
+      for (int x = 0; x < w; ++x) column[x] += k * (rowA[x] + rowB[x]);
     }
   }
   return out;
@@ -209,48 +215,74 @@ std::vector<float> orientations(const Plane &g, float px, float py, float sigma)
 }
 
 void describe(const Plane &g, float px, float py, float sigma, float angle, float *out) {
+  static_assert((kDescriptorBins & (kDescriptorBins - 1)) == 0);
   std::fill_n(out, kDescriptorSize, 0.f);
   const float cosA = std::cos(angle), sinA = std::sin(angle);
   const float cell = 3.f * sigma;
+  const float invCell = 1.f / cell;
+  const float cosScaled = cosA * invCell, sinScaled = sinA * invCell;
+  const float gridOffset = 0.5f * kDescriptorGrid - 0.5f;
+  const float binScale = static_cast<float>(kDescriptorBins) / kTwoPi;
+  constexpr float kInvTwoWeightSigmaSq = 0.5f / ((0.5f * kDescriptorGrid) * (0.5f * kDescriptorGrid));
   const int radius = static_cast<int>(std::lround(cell * std::numbers::sqrt2_v<float> * (kDescriptorGrid + 1) * 0.5f));
   const int cx = static_cast<int>(std::lround(px)), cy = static_cast<int>(std::lround(py));
   const float fracX = px - static_cast<float>(cx), fracY = py - static_cast<float>(cy);
+  const int w = g.width;
+  const int dy0 = std::max(-radius, 1 - cy), dy1 = std::min(radius, g.height - 2 - cy);
+  const int dx0 = std::max(-radius, 1 - cx), dx1 = std::min(radius, w - 2 - cx);
   float histogram[kDescriptorGrid][kDescriptorGrid][kDescriptorBins]{};
 
-  for (int dy = -radius; dy <= radius; ++dy) {
-    for (int dx = -radius; dx <= radius; ++dx) {
-      const int x = cx + dx, y = cy + dy;
-      if (x < 1 || y < 1 || x >= g.width - 1 || y >= g.height - 1) continue;
-      const float rx = static_cast<float>(dx) - fracX, ry = static_cast<float>(dy) - fracY;
+  for (int dy = dy0; dy <= dy1; ++dy) {
+    const int y = cy + dy;
+    const float *rowPtr = g.values.data() + static_cast<std::size_t>(y) * w;
+    const float ry = static_cast<float>(dy) - fracY;
+    for (int dx = dx0; dx <= dx1; ++dx) {
+      const float rx = static_cast<float>(dx) - fracX;
       // In descriptor cells, relative to the keypoint's own orientation.
-      const float u = (cosA * rx + sinA * ry) / cell, v = (-sinA * rx + cosA * ry) / cell;
-      const float col = u + 0.5f * kDescriptorGrid - 0.5f, row = v + 0.5f * kDescriptorGrid - 0.5f;
+      const float u = cosScaled * rx + sinScaled * ry, v = -sinScaled * rx + cosScaled * ry;
+      const float col = u + gridOffset, row = v + gridOffset;
       if (col <= -1.f || row <= -1.f || col >= kDescriptorGrid || row >= kDescriptorGrid) continue;
 
-      const float gx = g.at(x + 1, y) - g.at(x - 1, y), gy = g.at(x, y + 1) - g.at(x, y - 1);
+      const int x = cx + dx;
+      const float gx = rowPtr[x + 1] - rowPtr[x - 1], gy = rowPtr[x + w] - rowPtr[x - w];
       float relative = fast_atan2(gy, gx) - angle;
-      while (relative < 0.f) relative += kTwoPi;
-      while (relative >= kTwoPi) relative -= kTwoPi;
-      const float bin = relative / kTwoPi * kDescriptorBins;
-      const float weightSigma = 0.5f * kDescriptorGrid;
-      const float magnitude = std::sqrt(gx * gx + gy * gy) * fast_exp_neg(0.5f * (u * u + v * v) / (weightSigma * weightSigma));
+      if (relative < 0.f) relative += kTwoPi;
+      if (relative < 0.f) relative += kTwoPi;
+      if (relative >= kTwoPi) relative -= kTwoPi;
+      const float bin = relative * binScale;
+      const float magnitude = std::sqrt(gx * gx + gy * gy) * fast_exp_neg(kInvTwoWeightSigmaSq * (u * u + v * v));
 
       // Share each sample between the 8 nearest histogram cells.
       const int r0 = static_cast<int>(std::floor(row)), c0 = static_cast<int>(std::floor(col));
       const int b0 = static_cast<int>(std::floor(bin));
       const float dr = row - static_cast<float>(r0), dc = col - static_cast<float>(c0), db = bin - static_cast<float>(b0);
-      for (int ir = 0; ir < 2; ++ir) {
-        const int r = r0 + ir;
-        if (r < 0 || r >= kDescriptorGrid) continue;
-        const float wr = ir == 0 ? 1.f - dr : dr;
-        for (int ic = 0; ic < 2; ++ic) {
-          const int c = c0 + ic;
-          if (c < 0 || c >= kDescriptorGrid) continue;
-          const float wc = ic == 0 ? 1.f - dc : dc;
-          for (int ib = 0; ib < 2; ++ib) {
-            const float wb = ib == 0 ? 1.f - db : db;
-            histogram[r][c][(b0 + ib) % kDescriptorBins] += magnitude * wr * wc * wb;
-          }
+      const int b0m = b0 & (kDescriptorBins - 1);
+      const int b1m = (b0 + 1) & (kDescriptorBins - 1);
+      const float wb0 = 1.f - db, wb1 = db;
+      if (r0 >= 0) {
+        const float mr = magnitude * (1.f - dr);
+        if (c0 >= 0) {
+          const float mrc = mr * (1.f - dc);
+          histogram[r0][c0][b0m] += mrc * wb0;
+          histogram[r0][c0][b1m] += mrc * wb1;
+        }
+        if (c0 + 1 < kDescriptorGrid) {
+          const float mrc = mr * dc;
+          histogram[r0][c0 + 1][b0m] += mrc * wb0;
+          histogram[r0][c0 + 1][b1m] += mrc * wb1;
+        }
+      }
+      if (r0 + 1 < kDescriptorGrid) {
+        const float mr = magnitude * dr;
+        if (c0 >= 0) {
+          const float mrc = mr * (1.f - dc);
+          histogram[r0 + 1][c0][b0m] += mrc * wb0;
+          histogram[r0 + 1][c0][b1m] += mrc * wb1;
+        }
+        if (c0 + 1 < kDescriptorGrid) {
+          const float mrc = mr * dc;
+          histogram[r0 + 1][c0 + 1][b0m] += mrc * wb0;
+          histogram[r0 + 1][c0 + 1][b1m] += mrc * wb1;
         }
       }
     }
@@ -305,25 +337,30 @@ ImageFeatures extract_features(const RgbImage &image, int maxFeatures) {
       const Plane &d0 = octave.dogs[static_cast<std::size_t>(s - 1)];
       const Plane &d1 = octave.dogs[static_cast<std::size_t>(s)];
       const Plane &d2 = octave.dogs[static_cast<std::size_t>(s + 1)];
+      const int w = base.width;
       for (int y = kBorder; y < base.height - kBorder; ++y) {
-        for (int x = kBorder; x < base.width - kBorder; ++x) {
-          const float v = d1.at(x, y);
-          if (std::abs(v) < 0.5f * kContrastThreshold) continue;
-          bool extreme = true;
-          for (int dz = 0; dz < 3 && extreme; ++dz) {
-            const Plane &d = dz == 0 ? d0 : dz == 1 ? d1 : d2;
-            for (int dy = -1; dy <= 1 && extreme; ++dy) {
-              for (int dx = -1; dx <= 1; ++dx) {
-                if (dz == 1 && dx == 0 && dy == 0) continue;
-                const float other = d.at(x + dx, y + dy);
-                if (v > 0.f ? other >= v : other <= v) {
-                  extreme = false;
-                  break;
-                }
-              }
-            }
+        const float *r0 = d0.values.data() + static_cast<std::size_t>(y) * w;
+        const float *r1 = d1.values.data() + static_cast<std::size_t>(y) * w;
+        const float *r2 = d2.values.data() + static_cast<std::size_t>(y) * w;
+        for (int x = kBorder; x < w - kBorder; ++x) {
+          const float v = r1[x];
+          if (v >= 0.5f * kContrastThreshold) {
+            if (v <= r1[x - 1] || v <= r1[x + 1] || v <= r1[x - w] || v <= r1[x + w]) continue;
+            if (v <= r1[x - w - 1] || v <= r1[x - w + 1] || v <= r1[x + w - 1] || v <= r1[x + w + 1]) continue;
+            if (v <= r0[x] || v <= r0[x - 1] || v <= r0[x + 1] || v <= r0[x - w] || v <= r0[x + w] ||
+                v <= r0[x - w - 1] || v <= r0[x - w + 1] || v <= r0[x + w - 1] || v <= r0[x + w + 1]) continue;
+            if (v <= r2[x] || v <= r2[x - 1] || v <= r2[x + 1] || v <= r2[x - w] || v <= r2[x + w] ||
+                v <= r2[x - w - 1] || v <= r2[x - w + 1] || v <= r2[x + w - 1] || v <= r2[x + w + 1]) continue;
+          } else if (v <= -0.5f * kContrastThreshold) {
+            if (v >= r1[x - 1] || v >= r1[x + 1] || v >= r1[x - w] || v >= r1[x + w]) continue;
+            if (v >= r1[x - w - 1] || v >= r1[x - w + 1] || v >= r1[x + w - 1] || v >= r1[x + w + 1]) continue;
+            if (v >= r0[x] || v >= r0[x - 1] || v >= r0[x + 1] || v >= r0[x - w] || v >= r0[x + w] ||
+                v >= r0[x - w - 1] || v >= r0[x - w + 1] || v >= r0[x + w - 1] || v >= r0[x + w + 1]) continue;
+            if (v >= r2[x] || v >= r2[x - 1] || v >= r2[x + 1] || v >= r2[x - w] || v >= r2[x + w] ||
+                v >= r2[x - w - 1] || v >= r2[x - w + 1] || v >= r2[x + w - 1] || v >= r2[x + w + 1]) continue;
+          } else {
+            continue;
           }
-          if (!extreme) continue;
 
           int rx = x, ry = y, rs = s;
           float ox = 0.f, oy = 0.f, os = 0.f, response = 0.f;
@@ -343,6 +380,8 @@ ImageFeatures extract_features(const RgbImage &image, int maxFeatures) {
 
   ImageFeatures features;
   const auto limit = static_cast<std::size_t>(std::max(maxFeatures, 1));
+  features.keypoints.reserve(limit);
+  features.descriptors.reserve(limit * static_cast<std::size_t>(kDescriptorSize));
   for (const Extremum &e : extrema) {
     if (features.keypoints.size() >= limit) break;
     const Plane &g = octaves[static_cast<std::size_t>(e.octave)].gaussians[static_cast<std::size_t>(e.scale)];
@@ -354,9 +393,22 @@ ImageFeatures extract_features(const RgbImage &image, int maxFeatures) {
       kp.y = e.y * factor + 0.5f;
       kp.scale = e.sigma * factor;
       kp.angle = angle;
-      const int ix = std::clamp(static_cast<int>(kp.x), 0, image.width - 1);
-      const int iy = std::clamp(static_cast<int>(kp.y), 0, image.height - 1);
-      std::copy_n(image.pixels.data() + (static_cast<std::size_t>(iy) * image.width + ix) * 3, 3, kp.color.data());
+      const float sx = std::clamp(kp.x - 0.5f, 0.f, static_cast<float>(image.width - 1));
+      const float sy = std::clamp(kp.y - 0.5f, 0.f, static_cast<float>(image.height - 1));
+      const int x0 = std::min(static_cast<int>(sx), image.width - 1);
+      const int y0 = std::min(static_cast<int>(sy), image.height - 1);
+      const int x1 = std::min(x0 + 1, image.width - 1);
+      const int y1 = std::min(y0 + 1, image.height - 1);
+      const float fx = sx - static_cast<float>(x0), fy = sy - static_cast<float>(y0);
+      const std::uint8_t *p00 = image.pixels.data() + (static_cast<std::size_t>(y0) * image.width + x0) * 3;
+      const std::uint8_t *p10 = image.pixels.data() + (static_cast<std::size_t>(y0) * image.width + x1) * 3;
+      const std::uint8_t *p01 = image.pixels.data() + (static_cast<std::size_t>(y1) * image.width + x0) * 3;
+      const std::uint8_t *p11 = image.pixels.data() + (static_cast<std::size_t>(y1) * image.width + x1) * 3;
+      for (std::size_t c = 0; c < 3; ++c) {
+        const float top = p00[c] * (1.f - fx) + p10[c] * fx;
+        const float bot = p01[c] * (1.f - fx) + p11[c] * fx;
+        kp.color[c] = static_cast<std::uint8_t>(std::clamp(std::lround(top * (1.f - fy) + bot * fy), 0l, 255l));
+      }
       features.keypoints.push_back(kp);
       features.descriptors.resize(features.descriptors.size() + kDescriptorSize);
       describe(g, e.x, e.y, e.sigma, angle, features.descriptors.data() + features.descriptors.size() - kDescriptorSize);

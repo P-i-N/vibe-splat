@@ -1,10 +1,9 @@
 #version 460
 // Loss, part 2: per-pixel adjoint dL/dImage for
 //   L = (1 - lambda) mean|image - target| + lambda (1 - mean SSIM)
-// with means over pixels and channels. The window is symmetric, so the
-// derivative applies the same weights to the fields of part 1: a horizontal
-// pass into shared memory, then a vertical pass out of it, one workgroup per
-// 16x16 tile as in part 1. Each workgroup also writes the L1 total of its pixels.
+// with means over pixels and channels. Stages the 26x26 tile+halo of the 9
+// contiguous per-pixel SSIM field floats (36 B/pixel) once in shared memory,
+// followed by horizontal and vertical 11-tap passes.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
@@ -14,7 +13,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(std430, binding = 0) readonly buffer Image { vec4 image[]; };
 layout(std430, binding = 1) readonly buffer Target { uint target[]; };
-layout(std430, binding = 2) readonly buffer Fields { vec4 fields[]; }; // Plane j at j * pixels
+layout(std430, binding = 2) readonly buffer Fields { float fields[]; }; // 9 floats per pixel: P.rgb, Q.rgb, R.rgb
 layout(std430, binding = 3) writeonly buffer Adjoint { vec4 adjoint[]; };
 layout(std430, binding = 4) buffer GroupTotals { vec2 groupTotals[]; }; // x: SSIM, y: L1
 layout(std430, binding = 5) buffer ErrorMax { uint errorMax; }; // The worst pixel, over 65535, when scoring
@@ -26,11 +25,12 @@ const float WEIGHTS[11] = float[](0.00102838, 0.00759876, 0.03600077, 0.10936069
                                   0.21300554, 0.10936069, 0.03600077, 0.00759876, 0.00102838);
 const int HALO = 5;
 const int ROWS = 16 + 2 * HALO;
+const int COLS = 16 + 2 * HALO;
+const int H_COUNT = ROWS * 16;
+const int STAGE_COUNT = ROWS * COLS;
 
-// Horizontal window sums of the three fields for the tile's columns and ROWS rows.
-shared float h[3][3][ROWS * 16];
+shared float s_buf[9 * STAGE_COUNT];
 
-// The target's luminance at a pixel, clamped to the image.
 float target_luminance(int x, int y) {
   x = clamp(x, 0, int(pc.width) - 1);
   y = clamp(y, 0, int(pc.height) - 1);
@@ -38,41 +38,75 @@ float target_luminance(int x, int y) {
   return luminance;
 }
 
-// A Laplacian of the target's luminance, in [0, 1): the edge weight of the
-// edge-aware score (Improving Densification in 3DGS, CVPR 2026).
 float target_edge(int x, int y) {
-  // As differences, so that a flat patch gives exactly zero in float. precise
-  // keeps the compiler from regrouping them, which Mesa's RADV otherwise does.
   precise const float centre = target_luminance(x, y);
-  precise const float laplacian =(target_luminance(x - 1, y) - centre) + (target_luminance(x + 1, y) - centre) +
-                          (target_luminance(x, y - 1) - centre) + (target_luminance(x, y + 1) - centre);
+  precise const float laplacian = (target_luminance(x - 1, y) - centre) + (target_luminance(x + 1, y) - centre) +
+                                  (target_luminance(x, y - 1) - centre) + (target_luminance(x, y + 1) - centre);
   return clamp(abs(laplacian) / 4.0, 0.0, 0.999);
+}
+
+void horizontal_sums(int i, int x0, int y0, out vec3 p, out vec3 q, out vec3 s) {
+  const int r = i / 16, c = i % 16;
+  const int y = y0 + r - HALO, x = x0 + c;
+  p = vec3(0.0);
+  q = vec3(0.0);
+  s = vec3(0.0);
+  if (y >= 0 && y < int(pc.height) && x < int(pc.width)) {
+    const int u0 = max(x - 5, 0), u1 = min(x + 5, int(pc.width) - 1);
+    const int rowBase = r * COLS + (c + HALO);
+    for (int u = u0; u <= u1; ++u) {
+      const int du = u - x;
+      const float w = WEIGHTS[du + 5];
+      const uint base = uint(rowBase + du) * 9u;
+      p += w * vec3(s_buf[base + 0u], s_buf[base + 1u], s_buf[base + 2u]);
+      q += w * vec3(s_buf[base + 3u], s_buf[base + 4u], s_buf[base + 5u]);
+      s += w * vec3(s_buf[base + 6u], s_buf[base + 7u], s_buf[base + 8u]);
+    }
+  }
+}
+
+void store_horizontal(uint i, vec3 p, vec3 q, vec3 s) {
+  for (int k = 0; k < 3; ++k) {
+    s_buf[(0 * 3 + k) * H_COUNT + int(i)] = p[k];
+    s_buf[(1 * 3 + k) * H_COUNT + int(i)] = q[k];
+    s_buf[(2 * 3 + k) * H_COUNT + int(i)] = s[k];
+  }
 }
 
 void main() {
   const uint tile = gl_WorkGroupID.x;
   const int x0 = int(tile % pc.gridW) * 16, y0 = int(tile / pc.gridW) * 16;
-  const uint pixels = pc.width * pc.height;
+  const uint lid = gl_LocalInvocationIndex;
 
-  for (uint i = gl_LocalInvocationIndex; i < uint(ROWS * 16); i += 256u) {
-    const int r = int(i) / 16, c = int(i) % 16;
-    const int y = y0 + r - HALO, x = x0 + c;
-    vec3 p = vec3(0.0), q = vec3(0.0), s = vec3(0.0);
-    if (y >= 0 && y < int(pc.height) && x < int(pc.width)) {
-      const int u0 = max(x - 5, 0), u1 = min(x + 5, int(pc.width) - 1);
-      for (int u = u0; u <= u1; ++u) {
-        const float w = WEIGHTS[u - x + 5];
-        const uint at = uint(y) * pc.width + uint(u);
-        p += w * fields[at].rgb;
-        q += w * fields[pixels + at].rgb;
-        s += w * fields[2u * pixels + at].rgb;
+  for (uint idx = lid; idx < uint(STAGE_COUNT); idx += 256u) {
+    const int r = int(idx) / COLS, c = int(idx) % COLS;
+    const int y = y0 + r - HALO, x = x0 + c - HALO;
+    const uint dst = idx * 9u;
+    if (y >= 0 && y < int(pc.height) && x >= 0 && x < int(pc.width)) {
+      const uint src = (uint(y) * pc.width + uint(x)) * 9u;
+      for (uint f = 0u; f < 9u; ++f) {
+        s_buf[dst + f] = fields[src + f];
+      }
+    } else {
+      for (uint f = 0u; f < 9u; ++f) {
+        s_buf[dst + f] = 0.0;
       }
     }
-    for (int k = 0; k < 3; ++k) {
-      h[0][k][i] = p[k];
-      h[1][k][i] = q[k];
-      h[2][k][i] = s[k];
-    }
+  }
+  barrier();
+
+  vec3 p0, q0, s0;
+  horizontal_sums(int(lid), x0, y0, p0, q0, s0);
+  vec3 p1 = vec3(0.0), q1 = vec3(0.0), s1 = vec3(0.0);
+  const uint i1 = lid + 256u;
+  if (i1 < uint(H_COUNT)) {
+    horizontal_sums(int(i1), x0, y0, p1, q1, s1);
+  }
+  barrier();
+
+  store_horizontal(lid, p0, q0, s0);
+  if (i1 < uint(H_COUNT)) {
+    store_horizontal(i1, p1, q1, s1);
   }
   barrier();
 
@@ -90,15 +124,14 @@ void main() {
     const int v0 = max(py - 5, 0), v1 = min(py + 5, int(pc.height) - 1);
     for (int v = v0; v <= v1; ++v) {
       const float w = WEIGHTS[v - py + 5];
-      const uint at = uint((v - y0 + HALO) * 16) + gl_LocalInvocationID.x;
+      const int at = (v - y0 + HALO) * 16 + int(gl_LocalInvocationID.x);
       for (int k = 0; k < 3; ++k) {
-        p[k] += w * h[0][k][at];
-        q[k] += w * h[1][k][at];
-        r[k] += w * h[2][k][at];
+        p[k] += w * s_buf[(0 * 3 + k) * H_COUNT + at];
+        q[k] += w * s_buf[(1 * 3 + k) * H_COUNT + at];
+        r[k] += w * s_buf[(2 * 3 + k) * H_COUNT + at];
       }
     }
     const vec3 result = (1.0 - pc.lambda) * sign(difference) - pc.lambda * (p + 2.0 * x * q + y * r);
-    // When scoring, alpha holds the pixel's mean error, for train_error_mask.comp.
     const float error = own / 3.0;
     adjoint[pixel] = vec4(result * perValue, pc.scoring != 0u ? error : 0.0);
     if (pc.scoring != 0u) {
@@ -107,7 +140,7 @@ void main() {
     }
   }
   const float total = workgroup_sum(own);
-  if (gl_LocalInvocationIndex == 0u) {
+  if (lid == 0u) {
     groupTotals[tile].y = total;
   }
 }

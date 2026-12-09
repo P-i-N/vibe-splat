@@ -1,14 +1,14 @@
 #version 460
 // Pass 2 of a radix-sort pass: stable scatter.
 // Each workgroup walks its tile in rounds of 256 keys, in index order. A round
-// is sorted locally by digit with eight stable 1-bit splits, which gives each
-// key its rank among equal digits; the global position is then
+// is sorted locally by digit with four stable 2-bit splits (packing the three
+// lower bucket counts into 10-bit fields of one 32-bit scan word), which gives
+// each key its rank among equal digits; the global position is then
 //   scanned_hist[digit][tile] + keys of that digit in earlier rounds + rank.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #include "radix_common.glsl"
-#include "workgroup_scan.glsl"
 
 layout(local_size_x = 256) in;
 
@@ -23,62 +23,91 @@ shared uint s_run[RADIX_BUCKETS];
 shared uint s_start[RADIX_BUCKETS];
 shared uint s_key[RADIX_THREADS];
 shared uint s_val[RADIX_THREADS];
-shared uint s_valid[RADIX_THREADS];
-shared uint s_digit[RADIX_THREADS];
-
-uint digit_of(uint key, uint valid) {
-  return valid != 0u ? (key >> pc.shift) & 0xFFu : 0xFFu;
-}
+shared uint s_meta[RADIX_THREADS]; // (valid << 8) | digit
+shared uint s_scanSubgroupTotals[128];
+shared uint s_scanTotal;
 
 void main() {
   const uint lid = gl_LocalInvocationIndex;
   const uint tile = gl_WorkGroupID.x;
 
   s_base[lid] = offsets[lid * pc.numTiles + tile];
-  s_run[lid] = 0;
+  s_run[lid] = 0u;
   barrier();
 
-  for (uint r = 0; r < RADIX_KEYS_PER_THREAD; ++r) {
+  for (uint r = 0u; r < RADIX_KEYS_PER_THREAD; ++r) {
     const uint i = tile * RADIX_TILE + r * RADIX_THREADS + lid;
-    uint valid = i < pc.count ? 1u : 0u;
+    const uint valid = i < pc.count ? 1u : 0u;
     uint key = valid != 0u ? keysIn[i] : 0xFFFFFFFFu;
     uint val = valid != 0u ? valsIn[i] : 0u;
-    uint digit = digit_of(key, valid);
+    uint meta = (valid << 8u) | (valid != 0u ? (key >> pc.shift) & 0xFFu : 0xFFu);
 
-    // Stable local sort of this round by digit. Invalid keys (past the end)
-    // get digit 255 and, being last in index order, stay behind valid ones.
-    for (uint b = 0; b < 8u; ++b) {
-      const uint bit = (digit >> b) & 1u;
-      uint zeros;
-      const uint zerosBefore = workgroup_exclusive_add(1u - bit, zeros);
-      const uint dst = bit == 0u ? zerosBefore : zeros + (lid - zerosBefore);
+    // Stable local sort of this round by digit in 4 passes of 2 bits each.
+    // Invalid keys (past the end) get digit 255 and stay behind valid ones.
+    for (uint shift2 = 0u; shift2 < 8u; shift2 += 2u) {
+      const uint d2 = (meta >> shift2) & 3u;
+      const uint packed = d2 < 3u ? (1u << (d2 * 10u)) : 0u;
+
+      const uint inclusive = subgroupInclusiveAdd(packed);
+      const uint subgroupTotal = subgroupAdd(packed);
+      if (subgroupElect()) {
+        s_scanSubgroupTotals[gl_SubgroupID] = subgroupTotal;
+      }
+      barrier();
+      if (lid == 0u) {
+        uint running = 0u;
+        for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+          const uint t = s_scanSubgroupTotals[sg];
+          s_scanSubgroupTotals[sg] = running;
+          running += t;
+        }
+        s_scanTotal = running;
+      }
+      barrier();
+
+      const uint before = s_scanSubgroupTotals[gl_SubgroupID] + inclusive - packed;
+      const uint totals = s_scanTotal;
+      const uint c0 = totals & 0x3FFu;
+      const uint c1 = (totals >> 10u) & 0x3FFu;
+      const uint c2 = (totals >> 20u) & 0x3FFu;
+
+      uint dst;
+      if (d2 == 0u) {
+        dst = before & 0x3FFu;
+      } else if (d2 == 1u) {
+        dst = c0 + ((before >> 10u) & 0x3FFu);
+      } else if (d2 == 2u) {
+        dst = c0 + c1 + ((before >> 20u) & 0x3FFu);
+      } else {
+        const uint non3Before = (before & 0x3FFu) + ((before >> 10u) & 0x3FFu) + ((before >> 20u) & 0x3FFu);
+        dst = c0 + c1 + c2 + (lid - non3Before);
+      }
+
       s_key[dst] = key;
       s_val[dst] = val;
-      s_valid[dst] = valid;
+      s_meta[dst] = meta;
       barrier();
       key = s_key[lid];
       val = s_val[lid];
-      valid = s_valid[lid];
-      digit = digit_of(key, valid);
-      barrier();
+      meta = s_meta[lid];
     }
 
-    s_digit[lid] = digit;
-    barrier();
-    if (lid == 0u || s_digit[lid - 1u] != digit) {
+    const uint digit = meta & 0xFFu;
+    if (lid == 0u || (s_meta[lid - 1u] & 0xFFu) != digit) {
       s_start[digit] = lid;
     }
     barrier();
 
     const uint rank = lid - s_start[digit];
-    if (valid != 0u) {
-      const uint dst = s_base[digit] + s_run[digit] + rank;
+    const uint baseRun = s_run[digit];
+    if ((meta >> 8u) != 0u) {
+      const uint dst = s_base[digit] + baseRun + rank;
       keysOut[dst] = key;
       valsOut[dst] = val;
     }
     barrier();
-    if (lid == RADIX_THREADS - 1u || s_digit[lid + 1u] != digit) {
-      s_run[digit] += rank + 1u;
+    if (lid == RADIX_THREADS - 1u || (s_meta[lid + 1u] & 0xFFu) != digit) {
+      s_run[digit] = baseRun + rank + 1u;
     }
     barrier();
   }

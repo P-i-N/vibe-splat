@@ -4,6 +4,8 @@
 // view-dependent SH colour, and emit a depth sort key. Visible splats are
 // counted into the indirect draw arguments.
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "splat_types.glsl"
 
 layout(local_size_x = 256) in;
@@ -108,11 +110,7 @@ void write_splat(uint i, vec2 center, vec3 conic, vec3 color, float opacity) {
   splats[i] = s;
 }
 
-void main() {
-  const uint i = gl_GlobalInvocationID.x;
-  if (i >= cam.counts.x) {
-    return;
-  }
+bool preprocess_splat(uint i) {
   // Default: invisible. Key 0xFFFFFFFF sorts after every visible splat.
   keys[i] = 0xFFFFFFFFu;
   values[i] = i;
@@ -122,27 +120,26 @@ void main() {
   const vec2 scaleZOpacity = unpackHalf2x16(g.scaleZOpacity);
   const vec3 t = (cam.view * vec4(position, 1.0)).xyz;
   if (t.z < 0.2) {
-    return;
+    return false;
   }
   const float opacity = settings.pointMode != 0u ? 1.0 : scaleZOpacity.y;
   if (scaleZOpacity.y < 1.0 / 255.0) {
-    return;
+    return false;
   }
   const float fx = cam.intrinsics.x, fy = cam.intrinsics.y;
   const vec2 center = vec2(fx * t.x / t.z + cam.intrinsics.z, fy * t.y / t.z + cam.intrinsics.w);
-  const vec3 dir = normalize(position - cam.position.xyz);
 
   if (settings.pointMode != 0u) {
     const float r = settings.pointRadius;
     if (center.x + r < 0.0 || center.y + r < 0.0 || center.x - r > cam.viewport.x || center.y - r > cam.viewport.y) {
-      return;
+      return false;
     }
     // A Gaussian with sigma r / 2: solid in the middle, soft at the rim.
     const float inv = 4.0 / (r * r);
+    const vec3 dir = normalize(position - cam.position.xyz);
     write_splat(i, center, vec3(inv, 0.0, inv), eval_sh(i, dir), 1.0);
     keys[i] = 0xFFFFFFFFu - floatBitsToUint(t.z);
-    atomicAdd(draw.instanceCount, 1u);
-    return;
+    return true;
   }
 
   // 3D covariance: R S S^T R^T.
@@ -169,20 +166,30 @@ void main() {
   const float c = cov[1][1] + 0.3;
   const float det = a * c - b * b;
   if (det <= 0.0) {
-    return;
+    return false;
   }
   const vec3 conic = vec3(c, -b, a) / det;
   const float radius = splat_radius(a, b, c);
 
   if (center.x + radius < 0.0 || center.y + radius < 0.0 || center.x - radius > cam.viewport.x ||
       center.y - radius > cam.viewport.y) {
-    return;
+    return false;
   }
 
+  const vec3 dir = normalize(position - cam.position.xyz);
   write_splat(i, center, conic, eval_sh(i, dir), opacity);
 
   // Back-to-front order: larger depth must sort first, so invert the
   // (monotonic, positive) float bits.
   keys[i] = 0xFFFFFFFFu - floatBitsToUint(t.z);
-  atomicAdd(draw.instanceCount, 1u);
+  return true;
+}
+
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  const uint vis = (i < cam.counts.x && preprocess_splat(i)) ? 1u : 0u;
+  const uint subVis = subgroupAdd(vis);
+  if (subgroupElect() && subVis > 0u) {
+    atomicAdd(draw.instanceCount, subVis);
+  }
 }

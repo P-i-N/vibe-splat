@@ -1,6 +1,7 @@
 #version 460
-// Expands each visible splat (in back-to-front order) into a screen-space
-// quad covering its 3-sigma extent.
+// Expands each visible splat (in back-to-front order) into a tight oriented
+// screen-space quad aligned with the 2D conic's eigenvectors and bounded by
+// both its 1/255 opacity contour and its 3-sigma radius.
 #extension GL_GOOGLE_include_directive : require
 #include "splat_types.glsl"
 
@@ -12,23 +13,52 @@ layout(push_constant) uniform Push {
   float pointRadius; // Above 0 in point mode, where every quad has this radius
 } pc;
 
-layout(location = 0) out vec2 outOffset;            // pixel offset from the splat centre
+layout(location = 0) out vec2 outOffset; // pixel offset from the splat centre
 layout(location = 1) flat out vec4 outConicOpacity;
-layout(location = 2) flat out vec3 outColor;
+layout(location = 2) flat out vec4 outColorRadius;
 
 void main() {
   const Splat2D s = splats[order[gl_InstanceIndex]];
   const vec2 conicAB = unpackHalf2x16(s.conicAB), conicCOpacity = unpackHalf2x16(s.conicCOpacity);
   const vec3 conic = vec3(conicAB, conicCOpacity.x);
-  // The covariance is the conic's inverse, as preprocess.comp found it.
-  const float det = conic.x * conic.z - conic.y * conic.y;
-  const float radius = pc.pointRadius > 0.0 ? pc.pointRadius : splat_radius(conic.z / det, -conic.y / det, conic.x / det);
+  const float opacity = conicCOpacity.y;
+
   // Triangle strip corners: (-1,-1), (1,-1), (-1,1), (1,1).
   const vec2 corner = vec2(float(gl_VertexIndex & 1) * 2.0 - 1.0, float(gl_VertexIndex >> 1) * 2.0 - 1.0);
-  const vec2 offset = corner * radius;
+
+  float radius;
+  vec2 offset;
+  if (pc.pointRadius > 0.0) {
+    radius = pc.pointRadius;
+    offset = corner * radius;
+  } else {
+    // Eigenvalues of the conic directly, avoiding det = qx*qz - qy^2 underflow
+    // when half-float conic entries are small on wide splats.
+    const float mid = 0.5 * (conic.x + conic.z);
+    const float halfDiff = 0.5 * (conic.x - conic.z);
+    const float disc = sqrt(halfDiff * halfDiff + conic.y * conic.y);
+    const float muMin = max(mid - disc, 1e-12);
+    const float muMax = max(mid + disc, 1e-12);
+    const float lambdaMax = 1.0 / muMin;
+    const float lambdaMin = 1.0 / muMax;
+    const float midCov = 0.5 * (lambdaMax + lambdaMin);
+    const float discCov = 0.5 * (lambdaMax - lambdaMin);
+    radius = ceil(3.0 * sqrt(midCov + sqrt(max(0.1, discCov * discCov))));
+
+    const float reach = max(2.0 * log(max(255.0 * opacity, 1.0)), 0.0);
+    const float r1 = min(sqrt(reach * lambdaMax) + 0.5, 1.41421356 * radius);
+    const float r2 = min(sqrt(reach * lambdaMin) + 0.5, radius);
+    vec2 axis1 = vec2(1.0, 0.0);
+    if (disc > 1e-12) {
+      axis1 = normalize(halfDiff >= 0.0 ? vec2(-conic.y, halfDiff + disc) : vec2(disc - halfDiff, -conic.y));
+    }
+    const vec2 axis2 = vec2(-axis1.y, axis1.x);
+    offset = axis1 * (corner.x * r1) + axis2 * (corner.y * r2);
+  }
+
   const vec2 pixel = vec2(s.center[0], s.center[1]) + offset;
   gl_Position = vec4(pixel / pc.viewport * 2.0 - 1.0, 0.0, 1.0);
   outOffset = offset;
-  outConicOpacity = vec4(conic, conicCOpacity.y);
-  outColor = unpack_color(s.color);
+  outConicOpacity = vec4(conic, opacity);
+  outColorRadius = vec4(unpack_color(s.color), radius);
 }

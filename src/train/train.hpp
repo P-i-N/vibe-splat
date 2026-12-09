@@ -81,6 +81,7 @@ struct TrainOptions {
   // shrink. 0 is off.
   float opacityReg = 0.f;
   float scaleReg = 0.f;
+  float needleReg = 0.f; // Soft quadratic hinge when longest/middle axis ratio exceeds 12:1 (0: off)
   // 3DGS-MCMC's exploration noise on positions, as a multiple of the position
   // rate (its paper and gsplat use 5e5). 0 is off.
   float positionNoise = 0.f;
@@ -173,8 +174,11 @@ struct TrainData {
 };
 
 // The pinhole camera of a posed image, with its lens distortion ignored, for
-// images resized by `scale`.
-[[nodiscard]] Camera posed_camera(const ColmapImage &image, const ColmapCamera &camera, double scale = 1.0);
+// images resized by `scale` (or separate horizontal/vertical scales).
+[[nodiscard]] Camera posed_camera(const ColmapImage &image, const ColmapCamera &camera, double scaleX, double scaleY);
+[[nodiscard]] inline Camera posed_camera(const ColmapImage &image, const ColmapCamera &camera, double scale = 1.0) {
+  return posed_camera(image, camera, scale, scale);
+}
 
 // Loads project/sparse/0 and its images, on all cores, then finds the dense
 // starting points. `progress` is called after each image with how many are
@@ -233,7 +237,7 @@ private:
   [[nodiscard]] std::size_t coarse_level(int iteration) const noexcept;
   // The view to train on, at the size the schedule asks for at `iteration`.
   [[nodiscard]] const TrainView &view_at(std::size_t index, int iteration) const;
-  void refill_order();
+  void refill_order(int nextIteration);
   // Mip-Splatting's 3D smoothing filter from the cameras of the current size.
   void refresh_filter(int iteration);
   // Writes the .ply, and returns the writing of the .cgc, with `quick` CGC
@@ -253,6 +257,7 @@ private:
   std::vector<ViewPose> poses_;
   std::mt19937 rng_, densifyRng_;
   std::vector<std::size_t> order_;
+  std::vector<float> viewLoss_;
   LearningRates rates_;
   double positionStart_ = 0.0, positionEnd_ = 0.0;
   GrowthBudget growth_;

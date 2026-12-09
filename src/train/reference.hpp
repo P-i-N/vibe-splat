@@ -24,6 +24,7 @@ struct ReferenceOptions {
   bool noCutoffs = false;
   float opacityReg = 0.f; // The 3DGS-MCMC penalties, as TrainerOptions
   float scaleReg = 0.f;
+  float needleReg = 0.f;  // Soft 1D needle hinge penalty above log(12) axis ratio
   // Mip-Splatting's 2D filter: a 0.1 pixel dilation instead of 0.3, with the
   // opacity scaled by sqrt(det(cov) / det(cov + 0.1 I)) to keep the integral.
   bool mipFilter2d = false;

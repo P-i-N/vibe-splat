@@ -23,14 +23,17 @@ void main() {
   const uint splat = values[r];
   const TrainSplat s = splats[splat];
   const uvec4 t = splat_tiles(s, uvec2(pc.gridW, pc.gridH));
+  const SplatTileScan scan = prepare_tile_scan(s);
   uint slot = offsets[r];
   for (uint y = t.y; y <= t.w; ++y) {
-    for (uint x = t.x; x <= t.z; ++x) {
-      // The same test as in train_bin_count.comp, so the counts hold.
-      if (!splat_reaches_tile(s, x, y)) {
-        continue;
-      }
-      entryKeys[slot] = y * pc.gridW + x;
+    uint tx0, tx1;
+    // The same scanline test as in train_bin_count.comp, so the counts hold.
+    if (!splat_row_tiles(s, scan, y, t.x, t.z, tx0, tx1)) {
+      continue;
+    }
+    const uint rowBase = y * pc.gridW;
+    for (uint x = tx0; x <= tx1; ++x) {
+      entryKeys[slot] = rowBase + x;
       entryValues[slot] = splat;
       ++slot;
     }

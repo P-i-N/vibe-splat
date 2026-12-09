@@ -38,21 +38,28 @@ constexpr std::size_t kMaxCodebook = 65536;
 
 float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
 
-void parallel_for(std::size_t n, const std::function<void(std::size_t)> &body) {
+template <class Fn> void parallel_for(std::size_t n, const Fn &body) {
+  if (n == 0) return;
   const std::size_t grain = std::clamp<std::size_t>(n / 64, 1, 4096);
-  const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+  const std::size_t chunks = (n + grain - 1) / grain;
+  const std::size_t threads = std::min<std::size_t>(std::max(1u, std::thread::hardware_concurrency()), chunks);
+  if (threads <= 1) {
+    for (std::size_t i = 0; i < n; ++i) body(i);
+    return;
+  }
   std::atomic<std::size_t> next{0};
-  std::vector<std::thread> pool;
-  for (unsigned t = 0; t < threads; ++t) {
+  std::vector<std::jthread> pool;
+  pool.reserve(threads);
+  for (std::size_t t = 0; t < threads; ++t) {
     pool.emplace_back([&] {
       for (;;) {
-        const std::size_t begin = next.fetch_add(grain);
+        const std::size_t begin = next.fetch_add(grain, std::memory_order_relaxed);
         if (begin >= n) return;
-        for (std::size_t i = begin; i < std::min(n, begin + grain); ++i) body(i);
+        const std::size_t end = std::min(n, begin + grain);
+        for (std::size_t i = begin; i < end; ++i) body(i);
       }
     });
   }
-  for (auto &t : pool) t.join();
 }
 
 // Spreads the low 21 bits of v so that bit i lands on bit 3i.
@@ -117,15 +124,47 @@ struct Codebook {
 };
 
 float distance2(const float *a, const float *b, std::size_t d) {
-  float sum = 0.f;
-  for (std::size_t i = 0; i < d; ++i) sum += (a[i] - b[i]) * (a[i] - b[i]);
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  std::size_t i = 0;
+  for (; i + 4 <= d; i += 4) {
+    const float d0 = a[i] - b[i], d1 = a[i + 1] - b[i + 1], d2 = a[i + 2] - b[i + 2], d3 = a[i + 3] - b[i + 3];
+    s0 += d0 * d0;
+    s1 += d1 * d1;
+    s2 += d2 * d2;
+    s3 += d3 * d3;
+  }
+  float sum = (s0 + s1) + (s2 + s3);
+  for (; i < d; ++i) {
+    const float diff = a[i] - b[i];
+    sum += diff * diff;
+  }
   return sum;
 }
 
 std::uint32_t nearest_center(const float *v, const float *centers, std::size_t k, std::size_t d) {
   float best = INFINITY;
   std::uint32_t label = 0;
-  for (std::size_t j = 0; j < k; ++j) {
+  std::size_t j = 0;
+  for (; j + 4 <= k; j += 4) {
+    const float *c0 = centers + j * d;
+    const float *c1 = c0 + d;
+    const float *c2 = c1 + d;
+    const float *c3 = c2 + d;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    for (std::size_t i = 0; i < d; ++i) {
+      const float vi = v[i];
+      const float d0 = vi - c0[i], d1 = vi - c1[i], d2 = vi - c2[i], d3 = vi - c3[i];
+      s0 += d0 * d0;
+      s1 += d1 * d1;
+      s2 += d2 * d2;
+      s3 += d3 * d3;
+    }
+    if (s0 < best) { best = s0; label = static_cast<std::uint32_t>(j); }
+    if (s1 < best) { best = s1; label = static_cast<std::uint32_t>(j + 1); }
+    if (s2 < best) { best = s2; label = static_cast<std::uint32_t>(j + 2); }
+    if (s3 < best) { best = s3; label = static_cast<std::uint32_t>(j + 3); }
+  }
+  for (; j < k; ++j) {
     const float e = distance2(v, centers + j * d, d);
     if (e < best) {
       best = e;

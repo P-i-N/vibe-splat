@@ -96,19 +96,64 @@ std::optional<Patch> normalised(Patch patch) {
   return patch;
 }
 
-Patch patch_at(const Gray &gray, float x, float y) {
+Patch patch_at_int(const Gray &gray, int x, int y) {
   Patch out;
   std::size_t k = 0;
   for (int v = -kPatch; v <= kPatch; ++v) {
-    for (int u = -kPatch; u <= kPatch; ++u) out[k++] = gray.sample(x + static_cast<float>(u), y + static_cast<float>(v));
+    const float *row = gray.pixels.data() + static_cast<std::size_t>(y + v) * gray.width + (x - kPatch);
+    for (int u = 0; u < 2 * kPatch + 1; ++u) out[k++] = row[u];
   }
   return out;
 }
 
-float correlation(const Patch &a, const Patch &b) {
+// Bilinearly samples a 7x7 patch at (x, y) inside `gray` (caller guarantees
+// `gray.holds(x, y)` so x >= kPatch > 0 and y >= kPatch > 0) and returns its
+// zero-mean normalised correlation with unit-norm zero-mean `wanted`, or -1 if
+// the patch lacks contrast.
+float correlate_at(const Gray &gray, float x, float y, const Patch &wanted) {
+  const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
+  const float u = x - static_cast<float>(x0), v = y - static_cast<float>(y0);
+  const float w00 = (1.f - u) * (1.f - v), w10 = u * (1.f - v), w01 = (1.f - u) * v, w11 = u * v;
+  Patch f;
   float sum = 0.f;
-  for (std::size_t k = 0; k < a.size(); ++k) sum += a[k] * b[k];
-  return sum;
+  std::size_t k = 0;
+  for (int dy = -kPatch; dy <= kPatch; ++dy) {
+    const float *row0 = gray.pixels.data() + static_cast<std::size_t>(y0 + dy) * gray.width + (x0 - kPatch);
+    const float *row1 = row0 + gray.width;
+    for (int dx = 0; dx < 2 * kPatch + 1; ++dx, ++k) {
+      const float val = row0[dx] * w00 + row0[dx + 1] * w10 + row1[dx] * w01 + row1[dx + 1] * w11;
+      f[k] = val;
+      sum += val;
+    }
+  }
+  const float mean = sum * (1.f / static_cast<float>(f.size()));
+  float lengthSq = 0.f, dot = 0.f;
+  for (std::size_t i = 0; i < f.size(); ++i) {
+    const float d = f[i] - mean;
+    lengthSq += d * d;
+    dot += wanted[i] * d;
+  }
+  if (lengthSq < kMinContrast * kMinContrast * static_cast<float>(f.size())) return -1.f;
+  if (dot <= 0.f) return 0.f;
+  return dot / std::sqrt(lengthSq);
+}
+
+std::array<float, 3> sample_rgb(const DensePointsView &view, float px, float py) {
+  const float cx = std::clamp(px, 0.f, static_cast<float>(view.camera.width - 1));
+  const float cy = std::clamp(py, 0.f, static_cast<float>(view.camera.height - 1));
+  const int x0 = std::min(static_cast<int>(cx), view.camera.width - 1);
+  const int y0 = std::min(static_cast<int>(cy), view.camera.height - 1);
+  const int x1 = std::min(x0 + 1, view.camera.width - 1);
+  const int y1 = std::min(y0 + 1, view.camera.height - 1);
+  const float fx = cx - static_cast<float>(x0), fy = cy - static_cast<float>(y0);
+  const float w00 = (1.f - fx) * (1.f - fy), w10 = fx * (1.f - fy), w01 = (1.f - fx) * fy, w11 = fx * fy;
+  const std::uint8_t *p00 = view.rgba.data() + (static_cast<std::size_t>(y0) * view.camera.width + x0) * 4;
+  const std::uint8_t *p10 = view.rgba.data() + (static_cast<std::size_t>(y0) * view.camera.width + x1) * 4;
+  const std::uint8_t *p01 = view.rgba.data() + (static_cast<std::size_t>(y1) * view.camera.width + x0) * 4;
+  const std::uint8_t *p11 = view.rgba.data() + (static_cast<std::size_t>(y1) * view.camera.width + x1) * 4;
+  return {p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+          p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+          p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11};
 }
 
 glm::vec2 project(const Camera &camera, const glm::vec3 &world, float &depth) {
@@ -165,34 +210,42 @@ std::vector<ColmapPoint> dense_points(std::span<const DensePointsView> views, st
     if (nearby.size() < kNeighbours) return;
     std::partial_sort(nearby.begin(), nearby.begin() + kNeighbours, nearby.end());
 
-    const Gray &first = prepared[nearby[0].second].gray, &second = prepared[nearby[1].second].gray;
-    const Camera &firstCamera = prepared[nearby[0].second].camera, &secondCamera = prepared[nearby[1].second].camera;
+    const std::size_t firstIdx = nearby[0].second, secondIdx = nearby[1].second;
+    const Gray &first = prepared[firstIdx].gray, &second = prepared[secondIdx].gray;
+    const Camera &firstCamera = prepared[firstIdx].camera, &secondCamera = prepared[secondIdx].camera;
     const glm::mat3 toWorld = glm::transpose(glm::mat3(reference.camera.view));
+    const glm::mat3 firstR(firstCamera.view);
+    const glm::vec3 firstP0 = glm::vec3(firstCamera.view * glm::vec4(reference.camera.position, 1.f));
     for (int y = kPatch; y < reference.gray.height - kPatch - 1; y += kGrid) {
       for (int x = kPatch; x < reference.gray.width - kPatch - 1; x += kGrid) {
-        const auto wanted = normalised(patch_at(reference.gray, static_cast<float>(x), static_cast<float>(y)));
+        const auto wanted = normalised(patch_at_int(reference.gray, x, y));
         if (!wanted) continue;
         const glm::vec3 ray = toWorld * glm::vec3((static_cast<float>(x) + 0.5f - reference.camera.cx) / reference.camera.fx,
                                                   (static_cast<float>(y) + 0.5f - reference.camera.cy) / reference.camera.fy, 1.f);
         const auto world_at = [&](float inverseDepth) { return reference.camera.position + ray / inverseDepth; };
+        const glm::vec3 firstDir = firstR * ray;
 
         // About half a pixel per step along the line in the neighbour.
         float depthNear = 0.f, depthFar = 0.f;
         const glm::vec2 a = project(firstCamera, world_at(inverseNear), depthNear), b = project(firstCamera, world_at(inverseFar), depthFar);
         if (depthNear <= 0.f || depthFar <= 0.f) continue;
         const int steps = std::clamp(static_cast<int>(2.f * glm::length(a - b)), 2, kMaxSteps);
+        const float invSteps = 1.f / static_cast<float>(steps);
         std::array<float, kMaxSteps + 1> scores;
         scores.fill(-1.f);
         int best = -1;
         const auto score = [&](int s) {
-          const float inverseDepth = inverseFar + (inverseNear - inverseFar) * static_cast<float>(s) / static_cast<float>(steps);
-          float depth = 0.f;
-          const glm::vec2 at = project(firstCamera, world_at(inverseDepth), depth);
-          if (depth <= 0.f || !first.holds(at.x - 0.5f, at.y - 0.5f)) return;
-          const auto found_patch = normalised(patch_at(first, at.x - 0.5f, at.y - 0.5f));
-          if (!found_patch) return;
-          scores[static_cast<std::size_t>(s)] = correlation(*wanted, *found_patch);
-          if (best < 0 || scores[static_cast<std::size_t>(s)] > scores[static_cast<std::size_t>(best)]) best = s;
+          const float inverseDepth = inverseFar + (inverseNear - inverseFar) * static_cast<float>(s) * invSteps;
+          const glm::vec3 h = firstP0 * inverseDepth + firstDir;
+          if (h.z <= 0.f) return;
+          const float invZ = 1.f / h.z;
+          const float px = firstCamera.fx * h.x * invZ + firstCamera.cx - 0.5f;
+          const float py = firstCamera.fy * h.y * invZ + firstCamera.cy - 0.5f;
+          if (!first.holds(px, py)) return;
+          const float c = correlate_at(first, px, py, *wanted);
+          if (c < 0.f) return;
+          scores[static_cast<std::size_t>(s)] = c;
+          if (best < 0 || c > scores[static_cast<std::size_t>(best)]) best = s;
         };
         // A whole pixel at a time, then the half pixels either side of the
         // best: half the patches, and the best's neighbours are always known.
@@ -215,20 +268,27 @@ std::vector<ColmapPoint> dense_points(std::span<const DensePointsView> views, st
           const float curve = below - 2.f * top + above;
           if (below > -1.f && above > -1.f && curve < 0.f) refined += std::clamp(0.5f * (below - above) / curve, -0.5f, 0.5f);
         }
-        const glm::vec3 world = world_at(inverseFar + (inverseNear - inverseFar) * refined / static_cast<float>(steps));
+        const glm::vec3 world = world_at(inverseFar + (inverseNear - inverseFar) * refined * invSteps);
         float depth = 0.f;
         const glm::vec2 third = project(secondCamera, world, depth);
         if (depth <= 0.f || !second.holds(third.x - 0.5f, third.y - 0.5f)) continue;
-        const auto thirdPatch = normalised(patch_at(second, third.x - 0.5f, third.y - 0.5f));
-        if (!thirdPatch || correlation(*wanted, *thirdPatch) < kMinThirdView) continue;
+        if (correlate_at(second, third.x - 0.5f, third.y - 0.5f, *wanted) < kMinThirdView) continue;
 
-        const DensePointsView &view = views[index];
-        const auto full_x = static_cast<std::size_t>(std::clamp((static_cast<float>(x) + 0.5f) * static_cast<float>(view.camera.width) / static_cast<float>(reference.gray.width), 0.f, static_cast<float>(view.camera.width - 1)));
-        const auto full_y = static_cast<std::size_t>(std::clamp((static_cast<float>(y) + 0.5f) * static_cast<float>(view.camera.height) / static_cast<float>(reference.gray.height), 0.f, static_cast<float>(view.camera.height - 1)));
-        const std::uint8_t *colour = view.rgba.data() + (full_y * static_cast<std::size_t>(view.camera.width) + full_x) * 4;
+        const DensePointsView &refView = views[index];
+        const float refX = (static_cast<float>(x) + 0.5f) * static_cast<float>(refView.camera.width) / static_cast<float>(reference.gray.width) - 0.5f;
+        const float refY = (static_cast<float>(y) + 0.5f) * static_cast<float>(refView.camera.height) / static_cast<float>(reference.gray.height) - 0.5f;
+        float d1 = 0.f, d2 = 0.f;
+        const glm::vec2 p1 = project(views[firstIdx].camera, world, d1);
+        const glm::vec2 p2 = project(views[secondIdx].camera, world, d2);
+        const auto c0 = sample_rgb(refView, refX, refY);
+        const auto c1 = sample_rgb(views[firstIdx], p1.x - 0.5f, p1.y - 0.5f);
+        const auto c2 = sample_rgb(views[secondIdx], p2.x - 0.5f, p2.y - 0.5f);
         ColmapPoint point{};
         point.position = glm::dvec3(world);
-        point.color = {colour[0], colour[1], colour[2]};
+        for (std::size_t ch = 0; ch < 3; ++ch) {
+          const float med = std::max(std::min(c0[ch], c1[ch]), std::min(std::max(c0[ch], c1[ch]), c2[ch]));
+          point.color[ch] = static_cast<std::uint8_t>(std::clamp(std::lround(med), 0l, 255l));
+        }
         local.push_back(point);
       }
     }

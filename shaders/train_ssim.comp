@@ -1,13 +1,10 @@
 #version 460
 // Loss, part 1: SSIM per pixel, with the 11x11 Gaussian window applied as a
 // horizontal pass into shared memory and a vertical pass out of it. One
-// workgroup per 16x16 tile; the horizontal pass covers the tile plus five
-// rows above and below. Writes the three per-pixel fields that the loss pass
-// turns into dSSIM/dImage:
-//   P = dS/dmu_x - 2 mu_x dS/dvar_x - mu_y dS/dcov,  Q = dS/dvar_x,  R = dS/dcov
-// each divided by the vertical and horizontal window's total weight, as the
-// window is cut off at the image border. Each workgroup also writes the SSIM
-// total of its pixels.
+// workgroup per 16x16 tile; the tile plus its 5-pixel halo (26x26 pixels) is
+// staged once in shared memory so the 11-tap horizontal pass reads from shared
+// memory rather than 11 times from global memory, writing 9 contiguous floats
+// per pixel (P.rgb, Q.rgb, R.rgb = 36 B/pixel).
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
@@ -17,7 +14,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(std430, binding = 0) readonly buffer Image { vec4 image[]; };
 layout(std430, binding = 1) readonly buffer Target { uint target[]; };
-layout(std430, binding = 2) writeonly buffer Fields { vec4 fields[]; }; // Plane j at j * pixels
+layout(std430, binding = 2) writeonly buffer Fields { float fields[]; }; // 9 floats per pixel: P.rgb, Q.rgb, R.rgb
 layout(std430, binding = 3) writeonly buffer GroupTotals { vec2 groupTotals[]; }; // x: SSIM, y: L1
 
 layout(push_constant) uniform Push { uint width; uint height; uint gridW; } pc;
@@ -27,9 +24,13 @@ const float WEIGHTS[11] = float[](0.00102838, 0.00759876, 0.03600077, 0.10936069
 const float C1 = 0.0001, C2 = 0.0009;
 const int HALO = 5;
 const int ROWS = 16 + 2 * HALO;
+const int COLS = 16 + 2 * HALO;
+const int H_COUNT = ROWS * 16;
 
-// Horizontal window means for the tile's columns and ROWS rows: x, y, x^2, y^2, xy.
-shared float h[5][3][ROWS * 16];
+// Reused across two phases: first holds the 26x26 input tile+halo (676 * 6 =
+// 4056 floats), then the horizontal window means for ROWS * 16 (15 * 416 =
+// 6240 floats): x, y, x^2, y^2, xy across 3 channels.
+shared float s_buf[5 * 3 * H_COUNT];
 
 float window_norm(int at, int size) {
   float norm = 0.0;
@@ -39,42 +40,86 @@ float window_norm(int at, int size) {
   return norm;
 }
 
+void horizontal_means(int i, int x0, int y0, out vec3 mx, out vec3 my, out vec3 xx, out vec3 yy, out vec3 xy) {
+  const int r = i / 16, c = i % 16;
+  const int y = y0 + r - HALO, x = x0 + c;
+  mx = vec3(0.0);
+  my = vec3(0.0);
+  xx = vec3(0.0);
+  yy = vec3(0.0);
+  xy = vec3(0.0);
+  if (y >= 0 && y < int(pc.height) && x < int(pc.width)) {
+    float norm = 0.0;
+    const int u0 = max(x - 5, 0), u1 = min(x + 5, int(pc.width) - 1);
+    const int rowBase = r * COLS + (c + HALO);
+    for (int u = u0; u <= u1; ++u) {
+      const int du = u - x;
+      const float w = WEIGHTS[du + 5];
+      const uint base = uint(rowBase + du) * 6u;
+      const vec3 a = vec3(s_buf[base + 0u], s_buf[base + 1u], s_buf[base + 2u]);
+      const vec3 b = vec3(s_buf[base + 3u], s_buf[base + 4u], s_buf[base + 5u]);
+      mx += w * a;
+      my += w * b;
+      xx += w * a * a;
+      yy += w * b * b;
+      xy += w * a * b;
+      norm += w;
+    }
+    const float invNorm = 1.0 / norm;
+    mx *= invNorm;
+    my *= invNorm;
+    xx *= invNorm;
+    yy *= invNorm;
+    xy *= invNorm;
+  }
+}
+
+void store_horizontal(uint i, vec3 mx, vec3 my, vec3 xx, vec3 yy, vec3 xy) {
+  for (int k = 0; k < 3; ++k) {
+    s_buf[(0 * 3 + k) * H_COUNT + int(i)] = mx[k];
+    s_buf[(1 * 3 + k) * H_COUNT + int(i)] = my[k];
+    s_buf[(2 * 3 + k) * H_COUNT + int(i)] = xx[k];
+    s_buf[(3 * 3 + k) * H_COUNT + int(i)] = yy[k];
+    s_buf[(4 * 3 + k) * H_COUNT + int(i)] = xy[k];
+  }
+}
+
 void main() {
   const uint tile = gl_WorkGroupID.x;
   const int x0 = int(tile % pc.gridW) * 16, y0 = int(tile / pc.gridW) * 16;
+  const uint lid = gl_LocalInvocationIndex;
 
-  for (uint i = gl_LocalInvocationIndex; i < uint(ROWS * 16); i += 256u) {
-    const int r = int(i) / 16, c = int(i) % 16;
-    const int y = y0 + r - HALO, x = x0 + c;
-    vec3 mx = vec3(0.0), my = vec3(0.0), xx = vec3(0.0), yy = vec3(0.0), xy = vec3(0.0);
-    if (y >= 0 && y < int(pc.height) && x < int(pc.width)) {
-      float norm = 0.0;
-      const int u0 = max(x - 5, 0), u1 = min(x + 5, int(pc.width) - 1);
-      for (int u = u0; u <= u1; ++u) {
-        const float w = WEIGHTS[u - x + 5];
-        const uint at = uint(y) * pc.width + uint(u);
-        const vec3 a = image[at].rgb;
-        const vec3 b = unpackUnorm4x8(target[at]).rgb;
-        mx += w * a;
-        my += w * b;
-        xx += w * a * a;
-        yy += w * b * b;
-        xy += w * a * b;
-        norm += w;
-      }
-      mx /= norm;
-      my /= norm;
-      xx /= norm;
-      yy /= norm;
-      xy /= norm;
+  for (uint idx = lid; idx < uint(ROWS * COLS); idx += 256u) {
+    const int r = int(idx) / COLS, c = int(idx) % COLS;
+    const int y = y0 + r - HALO, x = x0 + c - HALO;
+    vec3 a = vec3(0.0), b = vec3(0.0);
+    if (y >= 0 && y < int(pc.height) && x >= 0 && x < int(pc.width)) {
+      const uint at = uint(y) * pc.width + uint(x);
+      a = image[at].rgb;
+      b = unpackUnorm4x8(target[at]).rgb;
     }
-    for (int k = 0; k < 3; ++k) {
-      h[0][k][i] = mx[k];
-      h[1][k][i] = my[k];
-      h[2][k][i] = xx[k];
-      h[3][k][i] = yy[k];
-      h[4][k][i] = xy[k];
-    }
+    const uint base = idx * 6u;
+    s_buf[base + 0u] = a.r;
+    s_buf[base + 1u] = a.g;
+    s_buf[base + 2u] = a.b;
+    s_buf[base + 3u] = b.r;
+    s_buf[base + 4u] = b.g;
+    s_buf[base + 5u] = b.b;
+  }
+  barrier();
+
+  vec3 mx0, my0, xx0, yy0, xy0;
+  horizontal_means(int(lid), x0, y0, mx0, my0, xx0, yy0, xy0);
+  vec3 mx1 = vec3(0.0), my1 = vec3(0.0), xx1 = vec3(0.0), yy1 = vec3(0.0), xy1 = vec3(0.0);
+  const uint i1 = lid + 256u;
+  if (i1 < uint(H_COUNT)) {
+    horizontal_means(int(i1), x0, y0, mx1, my1, xx1, yy1, xy1);
+  }
+  barrier();
+
+  store_horizontal(lid, mx0, my0, xx0, yy0, xy0);
+  if (i1 < uint(H_COUNT)) {
+    store_horizontal(i1, mx1, my1, xx1, yy1, xy1);
   }
   barrier();
 
@@ -82,42 +127,50 @@ void main() {
   float own = 0.0;
   if (px < int(pc.width) && py < int(pc.height)) {
     const float rowNorm = window_norm(py, int(pc.height));
+    const float invRowNorm = 1.0 / rowNorm;
     vec3 mx = vec3(0.0), my = vec3(0.0), xx = vec3(0.0), yy = vec3(0.0), xy = vec3(0.0);
     const int v0 = max(py - 5, 0), v1 = min(py + 5, int(pc.height) - 1);
     for (int v = v0; v <= v1; ++v) {
       const float w = WEIGHTS[v - py + 5];
-      const uint at = uint((v - y0 + HALO) * 16) + gl_LocalInvocationID.x;
+      const int at = (v - y0 + HALO) * 16 + int(gl_LocalInvocationID.x);
       for (int k = 0; k < 3; ++k) {
-        mx[k] += w * h[0][k][at];
-        my[k] += w * h[1][k][at];
-        xx[k] += w * h[2][k][at];
-        yy[k] += w * h[3][k][at];
-        xy[k] += w * h[4][k][at];
+        mx[k] += w * s_buf[(0 * 3 + k) * H_COUNT + at];
+        my[k] += w * s_buf[(1 * 3 + k) * H_COUNT + at];
+        xx[k] += w * s_buf[(2 * 3 + k) * H_COUNT + at];
+        yy[k] += w * s_buf[(3 * 3 + k) * H_COUNT + at];
+        xy[k] += w * s_buf[(4 * 3 + k) * H_COUNT + at];
       }
     }
-    mx /= rowNorm;
-    my /= rowNorm;
-    const vec3 vx = xx / rowNorm - mx * mx, vy = yy / rowNorm - my * my, cxy = xy / rowNorm - mx * my;
+    mx *= invRowNorm;
+    my *= invRowNorm;
+    const vec3 vx = xx * invRowNorm - mx * mx, vy = yy * invRowNorm - my * my, cxy = xy * invRowNorm - mx * my;
 
     const vec3 n1 = 2.0 * mx * my + C1, n2 = 2.0 * cxy + C2;
     const vec3 d1 = mx * mx + my * my + C1, d2 = vx + vy + C2;
-    const vec3 s = (n1 * n2) / (d1 * d2);
+    const vec3 invDenom = 1.0 / (d1 * d2);
+    const vec3 s = (n1 * n2) * invDenom;
     own = s.r + s.g + s.b;
 
-    // n1 and n2 are cancelled out of s by hand: n2 can be exactly zero, and
-    // s / n2 would then be NaN although the derivative is well defined.
-    const vec3 dMu = 2.0 * my * n2 / (d1 * d2) - s * 2.0 * mx / d1;
+    const vec3 dMu = 2.0 * my * n2 * invDenom - s * 2.0 * mx / d1;
     const vec3 dVar = -s / d2;
-    const vec3 dCov = 2.0 * n1 / (d1 * d2);
-    const float norm = rowNorm * window_norm(px, int(pc.width));
-    const uint pixels = pc.width * pc.height;
-    const uint pixel = uint(py) * pc.width + uint(px);
-    fields[pixel] = vec4((dMu - 2.0 * mx * dVar - my * dCov) / norm, 0.0);
-    fields[pixels + pixel] = vec4(dVar / norm, 0.0);
-    fields[2u * pixels + pixel] = vec4(dCov / norm, 0.0);
+    const vec3 dCov = 2.0 * n1 * invDenom;
+    const float invNorm = 1.0 / (rowNorm * window_norm(px, int(pc.width)));
+    const vec3 fp = (dMu - 2.0 * mx * dVar - my * dCov) * invNorm;
+    const vec3 fq = dVar * invNorm;
+    const vec3 fs = dCov * invNorm;
+    const uint base = (uint(py) * pc.width + uint(px)) * 9u;
+    fields[base + 0u] = fp.r;
+    fields[base + 1u] = fp.g;
+    fields[base + 2u] = fp.b;
+    fields[base + 3u] = fq.r;
+    fields[base + 4u] = fq.g;
+    fields[base + 5u] = fq.b;
+    fields[base + 6u] = fs.r;
+    fields[base + 7u] = fs.g;
+    fields[base + 8u] = fs.b;
   }
   const float total = workgroup_sum(own);
-  if (gl_LocalInvocationIndex == 0u) {
+  if (lid == 0u) {
     groupTotals[tile].x = total;
   }
 }

@@ -356,7 +356,11 @@ Context::Context(Context &&other) noexcept
       computeFamily_(other.computeFamily_),
       commandPool_(std::exchange(other.commandPool_, VK_NULL_HANDLE)),
       allocator_(std::exchange(other.allocator_, VK_NULL_HANDLE)),
-      info_(std::move(other.info_)) {}
+      oneShotCmd_(std::exchange(other.oneShotCmd_, VK_NULL_HANDLE)),
+      oneShotFence_(std::exchange(other.oneShotFence_, VK_NULL_HANDLE)),
+      oneShotBusy_(std::exchange(other.oneShotBusy_, false)),
+      info_(std::move(other.info_)),
+      hasMemoryBudget_(std::exchange(other.hasMemoryBudget_, false)) {}
 
 Context &Context::operator=(Context &&other) noexcept {
   if (this != &other) {
@@ -370,7 +374,11 @@ Context &Context::operator=(Context &&other) noexcept {
     computeFamily_ = other.computeFamily_;
     commandPool_ = std::exchange(other.commandPool_, VK_NULL_HANDLE);
     allocator_ = std::exchange(other.allocator_, VK_NULL_HANDLE);
+    oneShotCmd_ = std::exchange(other.oneShotCmd_, VK_NULL_HANDLE);
+    oneShotFence_ = std::exchange(other.oneShotFence_, VK_NULL_HANDLE);
+    oneShotBusy_ = std::exchange(other.oneShotBusy_, false);
     info_ = std::move(other.info_);
+    hasMemoryBudget_ = std::exchange(other.hasMemoryBudget_, false);
   }
   return *this;
 }
@@ -379,6 +387,12 @@ void Context::destroy() noexcept {
   if (device_ != VK_NULL_HANDLE) {
     vkDeviceWaitIdle(device_);
   }
+  if (oneShotFence_ != VK_NULL_HANDLE) {
+    vkDestroyFence(device_, oneShotFence_, nullptr);
+    oneShotFence_ = VK_NULL_HANDLE;
+  }
+  oneShotCmd_ = VK_NULL_HANDLE;
+  oneShotBusy_ = false;
   if (allocator_ != VK_NULL_HANDLE) {
     vmaDestroyAllocator(allocator_);
     allocator_ = VK_NULL_HANDLE;
@@ -406,19 +420,65 @@ void Context::destroy() noexcept {
 }
 
 VkCommandBuffer Context::begin_one_shot() {
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if (!oneShotBusy_) {
+    if (oneShotCmd_ == VK_NULL_HANDLE) {
+      VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+      ai.commandPool = commandPool_;
+      ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      ai.commandBufferCount = 1;
+      check(vkAllocateCommandBuffers(device_, &ai, &oneShotCmd_), "vkAllocateCommandBuffers");
+    } else {
+      check(vkResetCommandBuffer(oneShotCmd_, 0), "vkResetCommandBuffer");
+    }
+    if (oneShotFence_ == VK_NULL_HANDLE) {
+      VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      check(vkCreateFence(device_, &fci, nullptr, &oneShotFence_), "vkCreateFence");
+    }
+    check(vkBeginCommandBuffer(oneShotCmd_, &bi), "vkBeginCommandBuffer");
+    oneShotBusy_ = true;
+    return oneShotCmd_;
+  }
+
   VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   ai.commandPool = commandPool_;
   ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
   ai.commandBufferCount = 1;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
   check(vkAllocateCommandBuffers(device_, &ai, &cmd), "vkAllocateCommandBuffers");
-  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
   return cmd;
 }
 
+void Context::abort_one_shot(VkCommandBuffer cmd) noexcept {
+  vkEndCommandBuffer(cmd);
+  if (cmd == oneShotCmd_) {
+    oneShotBusy_ = false;
+  } else {
+    vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+  }
+}
+
 void Context::end_one_shot(VkCommandBuffer cmd) {
+  if (cmd == oneShotCmd_) {
+    oneShotBusy_ = false;
+    check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+    check(vkResetFences(device_, 1, &oneShotFence_), "vkResetFences");
+
+    VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cbi.commandBuffer = cmd;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = 1;
+    si.pCommandBufferInfos = &cbi;
+    const VkResult submitted = vkQueueSubmit2(computeQueue_, 1, &si, oneShotFence_);
+    const VkResult waited =
+        submitted == VK_SUCCESS ? vkWaitForFences(device_, 1, &oneShotFence_, VK_TRUE, UINT64_MAX) : submitted;
+    check(submitted, "vkQueueSubmit2");
+    check(waited, "vkWaitForFences");
+    return;
+  }
+
   check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};

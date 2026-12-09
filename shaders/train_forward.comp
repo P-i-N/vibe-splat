@@ -14,6 +14,9 @@
 // were blended. In stops, where the pixel stopped: the entries of the tile
 // list below this index were left out.
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
 #include "train_types.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in; // TILE_SIZE
@@ -40,12 +43,19 @@ void main() {
   const uint tx = tile % pc.gridW, ty = tile / pc.gridW;
   const uvec4 tilePixels = uvec4(tx * TILE_SIZE, ty * TILE_SIZE, min(tx * TILE_SIZE + TILE_SIZE, pc.width),
                                  min(ty * TILE_SIZE + TILE_SIZE, pc.height));
-  const uint x = tilePixels.x + gl_LocalInvocationID.x, y = tilePixels.y + gl_LocalInvocationID.y;
+  const uint quad = gl_LocalInvocationIndex >> 6u;
+  const uint inQuad = gl_LocalInvocationIndex & 63u;
+  const uint sub = inQuad >> 4u;
+  const uint inSub = inQuad & 15u;
+  const uint lx = (quad & 1u) * 8u + (sub & 1u) * 4u + (inSub & 3u);
+  const uint ly = (quad >> 1u) * 8u + (sub >> 1u) * 4u + (inSub >> 2u);
+  const uint x = tilePixels.x + lx, y = tilePixels.y + ly;
+  const vec2 pixel = vec2(float(x) + 0.5, float(y) + 0.5);
   const bool inside = x < pc.width && y < pc.height;
 
   const uvec2 range = ranges[tile];
   vec3 rgb = vec3(0.0);
-  float transmittance = 1.0, logTransmittance = 0.0;
+  float transmittance = 1.0;
   uint stop = range.x;
   bool done = !inside;
   if (gl_LocalInvocationIndex == 0u) {
@@ -67,34 +77,54 @@ void main() {
       batch[gl_LocalInvocationIndex] = splats[entryValues[end + gl_LocalInvocationIndex]];
     }
     barrier();
-    if (done) {
+    if (subgroupAll(done)) {
       continue;
     }
-    for (uint k = count; k-- > 0u;) {
-      const TrainSplat s = batch[k];
-      const uvec4 area = splat_pixels(s, tilePixels);
-      if (x < area.x || x >= area.z || y < area.y || y >= area.w) {
-        continue;
-      }
-      vec2 d;
-      float power, alpha;
-      if (!splat_at(s, x, y, d, power, alpha)) {
-        continue;
-      }
-      const float logRest = log(1.0 - alpha);
-      if (logTransmittance + logRest < LOG_MIN_TRANSMITTANCE) {
-        stop = end + k + 1u;
-        done = true;
-        atomicAdd(doneCount, 1u);
+    const vec2 sgMin = subgroupMin(done ? vec2(1e30) : pixel);
+    const vec2 sgMax = subgroupMax(done ? vec2(-1e30) : pixel);
+    for (uint chunkEnd = count; chunkEnd > 0u;) {
+      if (subgroupAll(done)) {
         break;
       }
-      rgb += transmittance * alpha * s.colorRadius.rgb;
-      transmittance *= 1.0 - alpha;
-      logTransmittance += logRest;
+      const uint chunk = min(32u, chunkEnd);
+      const uint base = chunkEnd - chunk;
+      chunkEnd = base;
+      uint myBits = 0u;
+      for (uint m = gl_SubgroupInvocationID; m < chunk; m += gl_SubgroupSize) {
+        const vec2 c = batch[base + m].center;
+        const vec2 e = batch[base + m].extent;
+        if (sgMin.x - c.x <= e.x && c.x - sgMax.x <= e.x && sgMin.y - c.y <= e.y && c.y - sgMax.y <= e.y) {
+          myBits |= (1u << m);
+        }
+      }
+      uint activeMask = subgroupOr(myBits);
+      while (activeMask != 0u) {
+        const int bit = findMSB(activeMask);
+        activeMask ^= (1u << uint(bit));
+        if (done) {
+          continue;
+        }
+        const uint k = base + uint(bit);
+        const TrainSplat s = batch[k];
+        vec2 d;
+        float power, alpha;
+        if (!splat_at_pixel(s, pixel, d, power, alpha)) {
+          continue;
+        }
+        const float nextTransmittance = transmittance * (1.0 - alpha);
+        if (nextTransmittance < 1.0e-4) {
+          stop = end + k + 1u;
+          done = true;
+          atomicAdd(doneCount, 1u);
+          continue;
+        }
+        rgb += transmittance * alpha * s.colorRadius.rgb;
+        transmittance = nextTransmittance;
+      }
     }
   }
   if (inside) {
-    image[y * pc.width + x] = vec4(rgb + transmittance * pc.background.rgb, logTransmittance);
+    image[y * pc.width + x] = vec4(rgb + transmittance * pc.background.rgb, log(transmittance));
     stops[y * pc.width + x] = stop;
   }
 }

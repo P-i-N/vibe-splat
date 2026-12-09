@@ -89,6 +89,30 @@ float trace_term(mat2 G, mat3x2 A, mat3 X, mat3x2 J) {
   return product[0][0] + product[1][1];
 }
 
+const float NEEDLE_LOG_RATIO = 2.48490665; // log(12.0): penalises 1D needles while sparing 2D flat disks
+
+vec3 needle_scale_gradient(vec3 logScale, float weight) {
+  if (weight <= 0.0) {
+    return vec3(0.0);
+  }
+  uint maxA = 0u;
+  if (logScale[1] > logScale[maxA]) maxA = 1u;
+  if (logScale[2] > logScale[maxA]) maxA = 2u;
+  uint minA = 0u;
+  if (logScale[1] <= logScale[minA] && 1u != maxA) minA = 1u;
+  if (logScale[2] <= logScale[minA] && 2u != maxA) minA = 2u;
+  if (minA == maxA) minA = (maxA + 1u) % 3u;
+  const uint midA = 3u - maxA - minA;
+  const float excess = logScale[maxA] - logScale[midA] - NEEDLE_LOG_RATIO;
+  if (excess <= 0.0) {
+    return vec3(0.0);
+  }
+  vec3 g = vec3(0.0);
+  g[maxA] = weight * excess;
+  g[midA] = -weight * excess;
+  return g;
+}
+
 // What densification decides on. Only this invocation touches this element.
 // Per half the image rather than per pixel, so that one threshold suits any resolution.
 void add_statistics(uint i) {
@@ -143,9 +167,10 @@ void chain(uint i, out vec3 poseW, out vec3 poseV) {
   if (!touched) {
     // Nothing from the pixels, but the penalties still apply.
     const float o = penalties ? pc.opacityReg * opacity * (1.0 - opacity) : 0.0;
+    const vec3 needle = needle_scale_gradient(logScale, pc.needleReg);
     for (uint a = 0u; a < 3u; ++a) {
       emit_position(i * 3u + a, 0.0, pc.rates[0], positionRadius);
-      emit_scale(i * 3u + a, penalties ? pc.scaleReg * exp(logScale[a]) : 0.0, pc.rates[1], scaleRadius);
+      emit_scale(i * 3u + a, (penalties ? pc.scaleReg * exp(logScale[a]) : 0.0) + needle[a], pc.rates[1], scaleRadius);
     }
     if (pc.mode != MODE_CURVATURE) {
       for (uint a = 0u; a < 4u; ++a) {
@@ -221,14 +246,16 @@ void chain(uint i, out vec3 poseW, out vec3 poseV) {
   gT += 2.0 * vec3(trace_term(G, dJx, X, J), trace_term(G, dJy, X, J), trace_term(G, dJz, X, J));
   vec3 gP = transpose(Rv) * gT;
 
-  // The 3D covariance: dL = tr(G3 dSigma).
-  const mat3x2 T = J * Rv;
-  const mat3 G3 = transpose(T) * G * T;
+  // The 3D covariance: dL = tr(Gcam dX) = tr(G3 dSigma).
+  const mat3 Gcam = transpose(J) * G * J;
+  const mat3 G3 = transpose(Rv) * Gcam * Rv;
+  const vec3 needle = needle_scale_gradient(logScale, pc.needleReg);
   vec3 gScale;
   for (int a = 0; a < 3; ++a) {
     const vec3 axis = R[a];
-    // Plus the filter's opacity factor moving with the scale, and the penalty.
-    gScale[a] = 2.0 * s2[a] * dot(axis, G3 * axis) + raw[at] * k2 * opacity * k3 * smooth3d / (s2[a] + smooth3d) + pc.scaleReg * exp(logScale[a]);
+    // Plus the filter's opacity factor moving with the scale, and the penalties.
+    gScale[a] = 2.0 * s2[a] * dot(axis, G3 * axis) + raw[at] * k2 * opacity * k3 * smooth3d / (s2[a] + smooth3d) +
+                pc.scaleReg * exp(logScale[a]) + needle[a];
   }
 
   // Rotation: dL = tr(P^T dR). The matrices are dR/dw, dR/dx, dR/dy, dR/dz of
@@ -273,9 +300,9 @@ void chain(uint i, out vec3 poseW, out vec3 poseV) {
     }
     gP += (gDir - dir * dot(dir, gDir)) / distance;
   }
-  if ((pc.flags & FLAG_POSE) != 0u && gP != vec3(0.0)) {
+  if ((pc.flags & FLAG_POSE) != 0u) {
     poseV = Rv * gP;
-    poseW = cross(t, poseV);
+    poseW = cross(t, gT) + 2.0 * (cross(X[0], Gcam[0]) + cross(X[1], Gcam[1]) + cross(X[2], Gcam[2]));
   }
 
   // Everything above read the values and the sums before any of them changes.
@@ -314,12 +341,9 @@ void chain(uint i, out vec3 poseW, out vec3 poseV) {
   }
 }
 
-// When refining poses: how the loss changes with the camera, from how it
-// changes with each Gaussian's position. Moving the camera by (rotation w,
-// translation v) moves a point t in camera space by w x t + v, so
-//   dL/dv = sum dL/dt    dL/dw = sum t x dL/dt
-// over each workgroup's Gaussians. It leaves out how the camera's rotation turns
-// each Gaussian's shape and view direction, which is much the smaller part.
+// When refining poses: how the loss changes with the camera (rotation w,
+// translation v in camera space, see refined_pose()), including how camera
+// motion transforms each Gaussian's centre, 3D covariance and view direction.
 void main() {
   const uint i = gl_GlobalInvocationID.x;
   vec3 w = vec3(0.0), v = vec3(0.0);

@@ -78,13 +78,19 @@ public:
   // its own frame-based submission.
   template <class F> void submit_and_wait(F &&record) {
     VkCommandBuffer cmd = begin_one_shot();
-    record(cmd);
+    try {
+      record(cmd);
+    } catch (...) {
+      abort_one_shot(cmd);
+      throw;
+    }
     end_one_shot(cmd);
   }
 
 private:
   VkCommandBuffer begin_one_shot();
   void end_one_shot(VkCommandBuffer cmd);
+  void abort_one_shot(VkCommandBuffer cmd) noexcept;
   void destroy() noexcept;
 
   VkInstance instance_ = VK_NULL_HANDLE;
@@ -96,6 +102,9 @@ private:
   std::uint32_t computeFamily_ = 0;
   VkCommandPool commandPool_ = VK_NULL_HANDLE;
   VmaAllocator allocator_ = VK_NULL_HANDLE;
+  VkCommandBuffer oneShotCmd_ = VK_NULL_HANDLE;
+  VkFence oneShotFence_ = VK_NULL_HANDLE;
+  bool oneShotBusy_ = false;
   DeviceInfo info_;
   bool hasMemoryBudget_ = false;
 };

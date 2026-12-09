@@ -50,6 +50,12 @@ struct TilePush {
   std::uint32_t width, height, gridW, tileCount;
   float background[4];
 };
+struct BackwardPush {
+  std::uint32_t width, height, gridW, tileCount;
+  float background[4];
+  std::uint32_t flags;
+};
+static_assert(sizeof(BackwardPush) == 36);
 struct SsimPush {
   std::uint32_t width, height, gridW;
 };
@@ -76,6 +82,7 @@ struct GradientPush {
   float rates[5];
   float restScale, beta1, beta2, epsilon, correction1, correction2, trustRegion, curvatureScale, curvatureBeta, perValue;
   std::uint32_t seed, shFloats;
+  float needleReg;
 };
 static_assert(sizeof(GradientPush) <= 128);
 
@@ -180,11 +187,11 @@ Trainer::Trainer(vk::Context &ctx, const GaussianCloud &initial, const TrainerOp
 
   fixedPoint_ = options.forceFixedPoint || !ctx.info().floatAtomicAdd;
   if (fixedPoint_) {
-    backward_.emplace(ctx, shaders::train_backward_fixed_comp(), 9, sizeof(TilePush));
+    backward_.emplace(ctx, shaders::train_backward_fixed_comp(), 9, sizeof(BackwardPush));
     fixedToFloat_.emplace(ctx, shaders::train_fixed_to_float_comp(), 1, sizeof(FixedPush));
     fixedScale_ = std::make_unique<Buffer>(ctx, sizeof(float), kStorage, MemoryUsage::Upload);
   } else {
-    backward_.emplace(ctx, shaders::train_backward_float_comp(), 8, sizeof(TilePush));
+    backward_.emplace(ctx, shaders::train_backward_float_comp(), 8, sizeof(BackwardPush));
   }
 
   for (const auto *values : {&initial.positions, &initial.scales, &initial.rotations, &initial.opacities}) {
@@ -195,6 +202,7 @@ Trainer::Trainer(vk::Context &ctx, const GaussianCloud &initial, const TrainerOp
 
   camera_ = std::make_unique<Buffer>(ctx, sizeof(GpuCamera), kStorage, MemoryUsage::Upload);
   counters_ = std::make_unique<Buffer>(ctx, sizeof(std::uint32_t) * 2, kStorage, MemoryUsage::Readback);
+  countersGpu_ = gpu_buffer(ctx, sizeof(std::uint32_t) * 2);
   errorMax_ = gpu_buffer(ctx, sizeof(std::uint32_t));
   allocate_per_gaussian();
 
@@ -241,22 +249,42 @@ std::vector<std::pair<std::string, double>> Trainer::timings() const {
 
 void Trainer::allocate_per_gaussian() {
   const VkDeviceSize n = count_;
-  splats_ = gpu_buffer(ctx_, n * sizeof(GpuSplat));
-  keys_ = gpu_buffer(ctx_, n * 4);
-  values_ = gpu_buffer(ctx_, n * 4);
-  tmpKeys_ = gpu_buffer(ctx_, n * 4);
-  tmpValues_ = gpu_buffer(ctx_, n * 4);
-  coverage_ = gpu_buffer(ctx_, n * 4);
-  rawGradients_ = gpu_buffer(ctx_, n * kRawGradientsPerSplat * sizeof(float));
-  stats_ = gpu_buffer(ctx_, n * 32);
-  filter3d_ = gpu_buffer(ctx_, n * sizeof(float));
+  if (!splats_ || splats_->size() < n * sizeof(GpuSplat)) {
+    VkDeviceSize cap = n + n / 4 + 1024;
+    if (options_.memoryBudget != ~std::uint64_t{0}) {
+      const std::uint64_t perG = bytes_per_gaussian();
+      const std::uint64_t maxFit = perG > 0 ? options_.memoryBudget / perG : n;
+      cap = std::max<VkDeviceSize>(n, std::min<VkDeviceSize>(cap, maxFit));
+    }
+    splats_.reset();
+    keys_.reset();
+    values_.reset();
+    tmpKeys_.reset();
+    tmpValues_.reset();
+    coverage_.reset();
+    rawGradients_.reset();
+    stats_.reset();
+    filter3d_.reset();
+    splats_ = gpu_buffer(ctx_, cap * sizeof(GpuSplat));
+    keys_ = gpu_buffer(ctx_, cap * 4);
+    values_ = gpu_buffer(ctx_, cap * 4);
+    tmpKeys_ = gpu_buffer(ctx_, cap * 4);
+    tmpValues_ = gpu_buffer(ctx_, cap * 4);
+    coverage_ = gpu_buffer(ctx_, cap * 4);
+    rawGradients_ = gpu_buffer(ctx_, cap * kRawGradientsPerSplat * sizeof(float));
+    stats_ = gpu_buffer(ctx_, cap * 32);
+    filter3d_ = gpu_buffer(ctx_, cap * sizeof(float));
+  }
   if (options_.poseGradients) {
-    poseTotals_ = std::make_unique<Buffer>(ctx_, VkDeviceSize{vk::div_up(count_, 256u)} * 6 * sizeof(float), kStorage, MemoryUsage::Readback);
+    const VkDeviceSize needed = VkDeviceSize{vk::div_up(count_, 256u)} * 6 * sizeof(float);
+    if (!poseTotals_ || poseTotals_->size() < needed) {
+      poseTotals_ = std::make_unique<Buffer>(ctx_, needed, kStorage, MemoryUsage::Readback);
+    }
   }
   ctx_.submit_and_wait([&](VkCommandBuffer cmd) {
-    clear(cmd, *stats_);
-    clear(cmd, *filter3d_);
-    clear(cmd, *rawGradients_);
+    vkCmdFillBuffer(cmd, stats_->handle(), 0, n * 32, 0);
+    vkCmdFillBuffer(cmd, filter3d_->handle(), 0, n * sizeof(float), 0);
+    vkCmdFillBuffer(cmd, rawGradients_->handle(), 0, n * kRawGradientsPerSplat * sizeof(float), 0);
     vk::compute_barrier(cmd);
   });
 }
@@ -287,7 +315,7 @@ void Trainer::ensure_size(int width, int height) {
     exposureTotals_ = std::make_unique<Buffer>(ctx_, (pixels + 255) / 256 * 12 * sizeof(float), kStorage, MemoryUsage::Readback);
     adjoint_ = gpu_buffer(ctx_, pixels * 16);
     edge_ = gpu_buffer(ctx_, pixels * 4);
-    fields_ = gpu_buffer(ctx_, pixels * 48);
+    fields_ = gpu_buffer(ctx_, pixels * 36);
     // The target is written by the CPU into staging memory and copied to the
     // device once per iteration, as the loss passes read it several times.
     targetStaging_ = std::make_unique<Buffer>(ctx_, pixels * 4, kStorage, MemoryUsage::Upload);
@@ -325,10 +353,14 @@ void Trainer::upload_camera(const Camera &camera) {
 
 // First submission: everything needed to learn how many tile entries this view
 // has, so that the buffers and the sort can be sized for it.
-std::uint32_t Trainer::record_prepare() {
+std::uint32_t Trainer::record_prepare(std::size_t targetBytes) {
   ctx_.submit_and_wait([&](VkCommandBuffer cmd) {
     begin_timing(cmd);
-    clear(cmd, *counters_);
+    if (targetBytes > 0) {
+      const VkBufferCopy copyTarget{0, 0, targetBytes};
+      vkCmdCopyBuffer(cmd, targetStaging_->handle(), target_->handle(), 1, &copyTarget);
+    }
+    clear(cmd, *countersGpu_);
     vk::compute_barrier(cmd);
     preprocess_.dispatch(cmd,
                          {groups_[0]->values.get(), groups_[1]->values.get(), groups_[2]->values.get(),
@@ -340,15 +372,18 @@ std::uint32_t Trainer::record_prepare() {
     sorter_.record(cmd, *keys_, *values_, *tmpKeys_, *tmpValues_, count_);
     vk::compute_barrier(cmd);
     mark(cmd, "depth sort");
-    binCount_.dispatch(cmd, {keys_.get(), values_.get(), splats_.get(), coverage_.get(), counters_.get()},
+    binCount_.dispatch(cmd, {keys_.get(), values_.get(), splats_.get(), coverage_.get(), countersGpu_.get()},
                        BinPush{count_, gridW_, tileCount_ / gridW_}, vk::div_up(count_, 256));
     vk::compute_barrier(cmd);
+    const VkBufferCopy copyCounters{0, 0, sizeof(std::uint32_t) * 2};
+    vkCmdCopyBuffer(cmd, countersGpu_->handle(), counters_->handle(), 1, &copyCounters);
     sorter_.record_scan(cmd, *coverage_, count_);
     vk::compute_barrier(cmd);
     mark(cmd, "count tiles");
   });
   finish_timing();
   counters_->invalidate();
+  lastVisible_ = counters_->as<std::uint32_t>()[0];
   const std::uint32_t entries = counters_->as<std::uint32_t>()[1];
 
   if (!entryKeys_ || entryKeys_->size() < VkDeviceSize{entries} * 4) {
@@ -377,11 +412,11 @@ std::uint32_t Trainer::record_prepare() {
 void Trainer::record_forward(VkCommandBuffer cmd, std::uint32_t entries) {
   clear(cmd, *ranges_);
   vk::compute_barrier(cmd);
-  if (entries > 0) {
+  if (entries > 0 && lastVisible_ > 0) {
     binEmit_.dispatch(cmd, {keys_.get(), values_.get(), splats_.get(), coverage_.get(), entryKeys_.get(), entryValues_.get()},
-                      BinPush{count_, gridW_, tileCount_ / gridW_}, vk::div_up(count_, 256));
+                      BinPush{lastVisible_, gridW_, tileCount_ / gridW_}, vk::div_up(lastVisible_, 256));
     vk::compute_barrier(cmd);
-    sorter_.record(cmd, *entryKeys_, *entryValues_, *tmpEntryKeys_, *tmpEntryValues_, entries, 16);
+    sorter_.record(cmd, *entryKeys_, *entryValues_, *tmpEntryKeys_, *tmpEntryValues_, entries, tileCount_ <= 256 ? 8u : 16u);
     vk::compute_barrier(cmd);
     tileRanges_.dispatch(cmd, {entryKeys_.get(), ranges_.get()}, CountPush{entries}, vk::div_up(entries, 256));
     vk::compute_barrier(cmd);
@@ -394,7 +429,7 @@ void Trainer::record_forward(VkCommandBuffer cmd, std::uint32_t entries) {
   mark(cmd, "composite");
 }
 
-void Trainer::record_backward(VkCommandBuffer cmd) {
+void Trainer::record_backward(VkCommandBuffer cmd, bool statistics) {
   const auto w = static_cast<std::uint32_t>(width_), h = static_cast<std::uint32_t>(height_);
   // A neutral exposure changes nothing, so its passes are left out.
   exposing_ = exposureValues_ != kNeutralExposure;
@@ -421,14 +456,17 @@ void Trainer::record_backward(VkCommandBuffer cmd) {
     vk::compute_barrier(cmd);
   }
   mark(cmd, "loss");
-  record_backward_from_adjoint(cmd);
+  record_backward_from_adjoint(cmd, statistics);
 }
 
-void Trainer::record_backward_from_adjoint(VkCommandBuffer cmd) {
+void Trainer::record_backward_from_adjoint(VkCommandBuffer cmd, bool statistics) {
   const auto w = static_cast<std::uint32_t>(width_), h = static_cast<std::uint32_t>(height_);
-  clear(cmd, *rawGradients_);
+  vkCmdFillBuffer(cmd, rawGradients_->handle(), 0, VkDeviceSize{count_} * kRawGradientsPerSplat * sizeof(float), 0);
   vk::compute_barrier(cmd);
-  const TilePush push{w, h, gridW_, tileCount_, {options_.background[0], options_.background[1], options_.background[2], 0.f}};
+  const std::uint32_t flags = (scoreErrorShare_ > 0.f ? 1u : 0u) | (statistics ? 2u : 0u);
+  const BackwardPush push{w, h, gridW_, tileCount_,
+                          {options_.background[0], options_.background[1], options_.background[2], 0.f},
+                          flags};
   if (fixedPoint_) {
     backward_->dispatch(cmd, {splats_.get(), entryValues_.get(), ranges_.get(), image_.get(), adjoint_.get(), stops_.get(), rawGradients_.get(), fixedScale_.get(), edge_.get()},
                         push, tileCount_);
@@ -447,6 +485,7 @@ void Trainer::record_chain(VkCommandBuffer cmd, Chain mode, bool statistics, con
   GradientPush push{};
   push.opacityReg = options_.opacityReg / static_cast<float>(count_);
   push.scaleReg = options_.scaleReg / static_cast<float>(count_);
+  push.needleReg = options_.needleReg / static_cast<float>(count_);
   push.mipFilter = options_.mipFilter2d ? 1u : 0u;
   push.shDropout = dropoutNow_;
   push.shRetained = shRetained_;
@@ -584,27 +623,25 @@ StepStats Trainer::run(const Camera &camera, std::span<const std::uint8_t> targe
   targetStaging_->flush();
   if (!nextTarget.empty()) prefetch_target(nextTarget);
   if (fixedPoint_) {
-    // Per-pixel derivatives carry a factor 1 / (3 pixels), which this undoes.
-    // The rest leaves a resolution of 1/64 and room for the sums.
-    fixedScale_->as<float>()[0] = 3.f * static_cast<float>(width_) * static_cast<float>(height_) * 64.f;
+    // Per-pixel derivatives carry a factor 1 / (3 pixels), which this undoes,
+    // capped at 2^25 so full-image sums stay well within signed 32-bit range.
+    fixedScale_->as<float>()[0] = std::min(3.f * static_cast<float>(width_) * static_cast<float>(height_) * 2048.f, 33554432.f);
     fixedScale_->flush();
   }
 
-  const std::uint32_t entries = record_prepare();
+  const bool statistics = collectStats_ || chain == Chain::Statistics;
+  const std::uint32_t entries = record_prepare(bytes);
   ctx_.submit_and_wait([&](VkCommandBuffer cmd) {
     begin_timing(cmd);
-    const VkBufferCopy region{0, 0, bytes};
-    vkCmdCopyBuffer(cmd, targetStaging_->handle(), target_->handle(), 1, &region);
     record_forward(cmd, entries);
-    record_backward(cmd);
-    record_chain(cmd, chain, true, rates);
+    record_backward(cmd, statistics);
+    record_chain(cmd, chain, statistics, rates);
     if (rates != nullptr && options_.positionNoise > 0.f) record_noise(cmd, options_.positionNoise * rates->position, adamStep_);
   });
   finish_timing();
   ++timedIterations_;
 
   groupTotals_->invalidate();
-  counters_->invalidate();
   const auto totals = groupTotals_->as<float>();
   double ssimSum = 0.0, l1Sum = 0.0;
   for (std::uint32_t g = 0; g < tileCount_; ++g) {
@@ -616,7 +653,7 @@ StepStats Trainer::run(const Camera &camera, std::span<const std::uint8_t> targe
   stats.l1 = static_cast<float>(l1Sum * perValue);
   stats.ssim = static_cast<float>(ssimSum * perValue);
   stats.loss = (1.f - options_.lambdaSsim) * stats.l1 + options_.lambdaSsim * (1.f - stats.ssim);
-  stats.visibleSplats = counters_->as<std::uint32_t>()[0];
+  stats.visibleSplats = lastVisible_;
   stats.tileEntries = entries;
   if (exposing_) {
     exposureTotals_->invalidate();
@@ -660,7 +697,7 @@ void Trainer::update_curvature() {
     begin_timing(cmd);
     hutchinson_.dispatch(cmd, {adjoint_.get()}, HutchinsonPush{pixels, curvatureUpdates_}, vk::div_up(pixels, 256));
     vk::compute_barrier(cmd);
-    record_backward_from_adjoint(cmd);
+    record_backward_from_adjoint(cmd, false);
     record_chain(cmd, Chain::Curvature, false, nullptr);
   });
   marks_.clear(); // Only training iterations count towards the timings
@@ -723,7 +760,7 @@ DensifyResult Trainer::relocate(const RelocateOptions &options, std::mt19937 &rn
 
 void Trainer::reset_densify_stats() {
   ctx_.submit_and_wait([&](VkCommandBuffer cmd) {
-    clear(cmd, *stats_);
+    vkCmdFillBuffer(cmd, stats_->handle(), 0, VkDeviceSize{count_} * 32, 0);
     vk::compute_barrier(cmd);
   });
 }
